@@ -5,7 +5,8 @@ import Foundation
 // version; the coefficients come from the chain's protocol parameters, so this
 // table only says which named parameter feeds which slot.
 //
-// Variant A backs PlutusV1/V2 and variant C backs PlutusV3. They are not
+// Variant A backs PlutusV1/V2 and variant C backs PlutusV3; the others are made
+// from these two, see `builtinCosts(version:protocolMajorVersion:_:)`. They are not
 // interchangeable: `modInteger`, `multiplyInteger`, `remainderInteger` and
 // `verifyEd25519Signature` are priced by different formulas, which is why the
 // V3 parameter list carries `modInteger-cpu-arguments-model-arguments-c00`
@@ -367,9 +368,8 @@ extension CostModel {
         ]
     }
 
-    /// Builtin costing functions for PlutusV3 (semantics variant C).
     /// Variant B: what PlutusV1 and V2 are priced by from the Chang hard fork
-    /// (major protocol version 9) onwards.
+    /// (major protocol version 9) until van Rossem.
     ///
     /// It is variant A with two cpu formulas changed. `multiplyInteger` moves from
     /// the sum of its argument sizes to their product, and
@@ -399,34 +399,143 @@ extension CostModel {
         return table
     }
 
+    /// Variant D: what PlutusV1 and V2 are priced by from the van Rossem hard
+    /// fork (major protocol version 11) onwards.
+    ///
+    /// It is variant B with the prices of division changed, the memory of
+    /// `modInteger` and `remainderInteger` following the divisor alone, and the
+    /// builtins that are new in that version.
+    static func builtinCostsVariantD(_ p: (String) -> Int64) -> [DefaultFunction: BuiltinCostingFunction] {
+        var table = builtinCostsVariantB(p)
+        chargeShortDividends(in: &table)
+        table.merge(builtinCostsFromVersion11(p)) { $1 }
+        for function in [DefaultFunction.modInteger, .remainderInteger] {
+            table[function]?.memory = .linearInY(
+                intercept: p("\(function)-memory-arguments-intercept"),
+                slope: p("\(function)-memory-arguments-slope")
+            )
+        }
+        return table
+    }
+
+    /// Variant E: what PlutusV3 is priced by from the van Rossem hard fork
+    /// onwards. It is variant C with the prices of division changed, and the
+    /// builtins that are new in that version.
+    static func builtinCostsVariantE(_ p: (String) -> Int64) -> [DefaultFunction: BuiltinCostingFunction] {
+        var table = builtinCostsVariantC(p)
+        chargeShortDividends(in: &table)
+        table.merge(builtinCostsFromVersion11(p)) { $1 }
+        return table
+    }
+
+    /// The builtins that every Plutus version gets with protocol version 11.
+    /// Variants D and E price them alike.
+    private static func builtinCostsFromVersion11(
+        _ p: (String) -> Int64
+    ) -> [DefaultFunction: BuiltinCostingFunction] {
+        [
+        .expModInteger: BuiltinCostingFunction(
+            cpu: .expModCost(c00: p("expModInteger-cpu-arguments-coefficient00"), c11: p("expModInteger-cpu-arguments-coefficient11"), c12: p("expModInteger-cpu-arguments-coefficient12")),
+            memory: .linearInZ(intercept: p("expModInteger-memory-arguments-intercept"), slope: p("expModInteger-memory-arguments-slope"))
+        ),
+        .dropList: BuiltinCostingFunction(
+            cpu: .linearInX(intercept: p("dropList-cpu-arguments-intercept"), slope: p("dropList-cpu-arguments-slope")),
+            memory: .constant(p("dropList-memory-arguments"))
+        ),
+        .lengthOfArray: BuiltinCostingFunction(
+            cpu: .constant(p("lengthOfArray-cpu-arguments")),
+            memory: .constant(p("lengthOfArray-memory-arguments"))
+        ),
+        .listToArray: BuiltinCostingFunction(
+            cpu: .linearInX(intercept: p("listToArray-cpu-arguments-intercept"), slope: p("listToArray-cpu-arguments-slope")),
+            memory: .linearInX(intercept: p("listToArray-memory-arguments-intercept"), slope: p("listToArray-memory-arguments-slope"))
+        ),
+        .indexArray: BuiltinCostingFunction(
+            cpu: .constant(p("indexArray-cpu-arguments")),
+            memory: .constant(p("indexArray-memory-arguments"))
+        ),
+        .bls12_381_G1_multiScalarMul: BuiltinCostingFunction(
+            cpu: .linearInX(intercept: p("bls12_381_G1_multiScalarMul-cpu-arguments-intercept"), slope: p("bls12_381_G1_multiScalarMul-cpu-arguments-slope")),
+            memory: .constant(p("bls12_381_G1_multiScalarMul-memory-arguments"))
+        ),
+        .bls12_381_G2_multiScalarMul: BuiltinCostingFunction(
+            cpu: .linearInX(intercept: p("bls12_381_G2_multiScalarMul-cpu-arguments-intercept"), slope: p("bls12_381_G2_multiScalarMul-cpu-arguments-slope")),
+            memory: .constant(p("bls12_381_G2_multiScalarMul-memory-arguments"))
+        ),
+        .insertCoin: BuiltinCostingFunction(
+            cpu: .linearInU(intercept: p("insertCoin-cpu-arguments-intercept"), slope: p("insertCoin-cpu-arguments-slope")),
+            memory: .linearInU(intercept: p("insertCoin-memory-arguments-intercept"), slope: p("insertCoin-memory-arguments-slope"))
+        ),
+        .lookupCoin: BuiltinCostingFunction(
+            cpu: .linearInZ(intercept: p("lookupCoin-cpu-arguments-intercept"), slope: p("lookupCoin-cpu-arguments-slope")),
+            memory: .constant(p("lookupCoin-memory-arguments"))
+        ),
+        .unionValue: BuiltinCostingFunction(
+            cpu: .withInteractionInXAndY(c00: p("unionValue-cpu-arguments-c00"), c10: p("unionValue-cpu-arguments-c10"), c01: p("unionValue-cpu-arguments-c01"), c11: p("unionValue-cpu-arguments-c11")),
+            memory: .addedSizes(intercept: p("unionValue-memory-arguments-intercept"), slope: p("unionValue-memory-arguments-slope"))
+        ),
+        .valueContains: BuiltinCostingFunction(
+            cpu: .constAboveDiagonal(constant: p("valueContains-cpu-arguments-constant"), model: .linearInXAndY(intercept: p("valueContains-cpu-arguments-model-arguments-intercept"), slopeX: p("valueContains-cpu-arguments-model-arguments-slope1"), slopeY: p("valueContains-cpu-arguments-model-arguments-slope2"))),
+            memory: .constant(p("valueContains-memory-arguments"))
+        ),
+        .valueData: BuiltinCostingFunction(
+            cpu: .linearInX(intercept: p("valueData-cpu-arguments-intercept"), slope: p("valueData-cpu-arguments-slope")),
+            memory: .linearInX(intercept: p("valueData-memory-arguments-intercept"), slope: p("valueData-memory-arguments-slope"))
+        ),
+        .unValueData: BuiltinCostingFunction(
+            cpu: .quadraticInX(c0: p("unValueData-cpu-arguments-c0"), c1: p("unValueData-cpu-arguments-c1"), c2: p("unValueData-cpu-arguments-c2")),
+            memory: .linearInX(intercept: p("unValueData-memory-arguments-intercept"), slope: p("unValueData-memory-arguments-slope"))
+        ),
+        .scaleValue: BuiltinCostingFunction(
+            cpu: .linearInY(intercept: p("scaleValue-cpu-arguments-intercept"), slope: p("scaleValue-cpu-arguments-slope")),
+            memory: .linearInY(intercept: p("scaleValue-memory-arguments-intercept"), slope: p("scaleValue-memory-arguments-slope"))
+        ),
+        ]
+    }
+
+    /// Prices `divideInteger` and `modInteger` in full when the dividend is
+    /// shorter than the divisor. Rounding down can take work then too, so
+    /// variants D and E do not charge the small constant that A to C do.
+    /// `quotientInteger` and `remainderInteger` keep it.
+    private static func chargeShortDividends(
+        in table: inout [DefaultFunction: BuiltinCostingFunction]
+    ) {
+        for function in [DefaultFunction.divideInteger, .modInteger] {
+            guard case .constAboveDiagonal(_, let model)? = table[function]?.cpu else {
+                preconditionFailure("\(function) has no price to change")
+            }
+            table[function]?.cpu = .aboveAndBelowDiagonal(model: model)
+        }
+    }
+
     /// The costing functions for a language at a protocol version.
     ///
     /// Plutus calls these builtin *semantics variants*, and which one applies
-    /// depends on both the language and the protocol version. V1 and V2 used
-    /// variant A up to the Chang hard fork and variant B since; V3, which only
-    /// exists from Chang, uses variant C.
+    /// depends on both the language and the protocol version:
     ///
-    /// Plutus also defines variants D and E for a later hard fork, changing how
-    /// `divideInteger` and `modInteger` are priced. Those are deliberately not
-    /// used here: mainnet at major version 11 still prices V3 by variant C, which
-    /// a transaction calling `divideInteger` nine times and `modInteger` nineteen
-    /// times confirms to the step. Adding D and E before a chain uses them would
-    /// make every such budget wrong.
+    /// | Protocol version | V1 and V2 | V3 |
+    /// |---|---|---|
+    /// | up to 8 | A | |
+    /// | 9 and 10, Chang and Plomin | B | C |
+    /// | from 11, van Rossem | D | E |
+    ///
+    /// Version 12 has variants F and G, with the prices of D and E.
     static func builtinCosts(
         version: PlutusVersion,
         protocolMajorVersion: Int,
         _ p: (String) -> Int64
     ) -> [DefaultFunction: BuiltinCostingFunction] {
-        switch version {
-            case .v3:
-                return builtinCostsVariantC(p)
-            case .v1, .v2:
-                return protocolMajorVersion < 9
-                    ? builtinCostsVariantA(p)
-                    : builtinCostsVariantB(p)
+        switch (version, protocolMajorVersion) {
+        case (.v3, 11...): return builtinCostsVariantE(p)
+        case (.v3, _): return builtinCostsVariantC(p)
+        case (_, 11...): return builtinCostsVariantD(p)
+        case (_, 9...): return builtinCostsVariantB(p)
+        default: return builtinCostsVariantA(p)
         }
     }
 
+    /// Builtin costing functions for PlutusV3 up to protocol version 10
+    /// (semantics variant C).
     static func builtinCostsVariantC(_ p: (String) -> Int64) -> [DefaultFunction: BuiltinCostingFunction] {
         [
         .addInteger: BuiltinCostingFunction(

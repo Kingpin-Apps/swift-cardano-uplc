@@ -118,6 +118,22 @@ public enum DefaultFunction: UInt8, CaseIterable, Sendable, Codable, Hashable {
     case countSetBits                   = 84
     case findFirstSetBit                = 85
     case ripemd_160                     = 86
+
+    // MARK: — Added with protocol version 11 (van Rossem)
+    case expModInteger                  = 87
+    case dropList                       = 88
+    case lengthOfArray                  = 89
+    case listToArray                    = 90
+    case indexArray                     = 91
+    case bls12_381_G1_multiScalarMul    = 92
+    case bls12_381_G2_multiScalarMul    = 93
+    case insertCoin                     = 94
+    case lookupCoin                     = 95
+    case unionValue                     = 96
+    case valueContains                  = 97
+    case valueData                      = 98
+    case unValueData                    = 99
+    case scaleValue                     = 100
 }
 
 extension DefaultFunction {
@@ -211,13 +227,28 @@ extension DefaultFunction {
             return 2
         case .countSetBits, .findFirstSetBit:
             return 1
+        case .expModInteger:
+            return 3
+        case .dropList, .indexArray, .bls12_381_G1_multiScalarMul, .bls12_381_G2_multiScalarMul:
+            return 2
+        case .lengthOfArray, .listToArray:
+            return 1
+        case .insertCoin:
+            return 4
+        case .lookupCoin:
+            return 3
+        case .unionValue, .valueContains, .scaleValue:
+            return 2
+        case .valueData, .unValueData:
+            return 1
         }
     }
 
     /// Number of `force` applications required before arguments can be supplied.
     public var forceCount: Int {
         switch self {
-        case .ifThenElse, .chooseUnit, .trace, .mkCons, .headList, .tailList, .nullList, .chooseData:
+        case .ifThenElse, .chooseUnit, .trace, .mkCons, .headList, .tailList, .nullList, .chooseData,
+             .dropList, .lengthOfArray, .listToArray, .indexArray:
             return 1
         case .fstPair, .sndPair, .chooseList:
             return 2

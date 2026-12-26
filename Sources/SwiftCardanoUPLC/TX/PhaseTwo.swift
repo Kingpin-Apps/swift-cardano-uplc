@@ -5,8 +5,37 @@ import SwiftCardanoCore
 public struct PhaseTwoResult: Sendable {
     /// Per-redeemer evaluation outcomes.
     public let redeemers: [RedeemerResult]
-    /// True if all scripts passed.
-    public var success: Bool { redeemers.allSatisfy(\.passed) }
+    /// Scripts that the transaction must run but gives no redeemer for. The
+    /// ledger refuses such a transaction.
+    public let missingRedeemers: [MissingRedeemer]
+    /// Inputs that were not among the resolved ones. Whether a script locks
+    /// them is not known, so none of them is in ``missingRedeemers``.
+    public let unresolvedInputs: [TransactionInput]
+    /// Whether the transaction says that its scripts pass.
+    public let isMarkedValid: Bool
+    /// Whether the units its redeemers declare add up to more than a
+    /// transaction may use. Known only when the declared units were enforced
+    /// and the protocol parameters given.
+    public let exceedsTransactionLimit: Bool
+
+    /// True if all scripts passed and none that had to run was left out.
+    ///
+    /// This does not look at ``isMarkedValid``: see ``isValid``.
+    public var success: Bool {
+        missingRedeemers.isEmpty && !exceedsTransactionLimit && redeemers.allSatisfy(\.passed)
+    }
+
+    /// True if all scripts passed and the transaction says so. One that is
+    /// marked invalid loses its collateral and does nothing else.
+    public var isValid: Bool { isMarkedValid && success }
+}
+
+/// A script that a transaction must run but gives no redeemer for.
+public struct MissingRedeemer: Sendable, Equatable {
+    /// The tag and index the redeemer would have.
+    public let tag: RedeemerTag
+    public let index: Int
+    public let scriptHash: Data
 }
 
 /// Outcome for a single redeemer's script evaluation.
@@ -27,6 +56,16 @@ public struct RedeemerResult: Sendable {
     /// the budget is not meaningful and must not be reported as execution
     /// units or compared against the transaction's declared units.
     public let budgetMeasured: Bool
+    /// The units the redeemer declares, which are what the ledger gives the
+    /// script to spend.
+    public let declaredUnits: ExecutionUnits?
+
+    /// Whether the script spent more than its redeemer declares, so would fail
+    /// on chain. Always false when the budget was not measured.
+    public var exceedsDeclaredUnits: Bool {
+        guard budgetMeasured, let declaredUnits, let consumedBudget else { return false }
+        return consumedBudget.cpu > declaredUnits.steps || consumedBudget.mem > declaredUnits.mem
+    }
 
     public init(
         index: Int,
@@ -35,7 +74,8 @@ public struct RedeemerResult: Sendable {
         logs: [String],
         error: MachineError?,
         budgetMeasured: Bool = false,
-        consumedBudget: ExBudget? = nil
+        consumedBudget: ExBudget? = nil,
+        declaredUnits: ExecutionUnits? = nil
     ) {
         self.index = index
         self.passed = passed
@@ -44,6 +84,7 @@ public struct RedeemerResult: Sendable {
         self.logs = logs
         self.error = error
         self.budgetMeasured = budgetMeasured
+        self.declaredUnits = declaredUnits
     }
 }
 
@@ -60,6 +101,8 @@ public struct PhaseTwo: @unchecked Sendable {
     /// ``ScriptContextBuilder/slotTimeline``. A transaction with a validity
     /// interval cannot be evaluated without one.
     private let slotTimeline: SlotTimeline?
+    /// The most units all scripts of a transaction may use together, when known.
+    private let transactionLimit: ProtocolParametersExecutionUnits?
 
     /// Primary initializer — caller supplies a cost model used for every
     /// language version.
@@ -68,9 +111,19 @@ public struct PhaseTwo: @unchecked Sendable {
         protocolMajorVersion: Int = 10,
         slotTimeline: SlotTimeline? = nil
     ) {
-        self.costModels = [.v1: costModel, .v2: costModel, .v3: costModel]
+        self.costModels = Self.everyVersion(costModel, protocolMajorVersion: protocolMajorVersion)
+        self.transactionLimit = nil
         self.protocolMajorVersion = protocolMajorVersion
         self.slotTimeline = slotTimeline
+    }
+
+    /// The same prices for scripts of every language version.
+    private static func everyVersion(
+        _ model: CostModel, protocolMajorVersion: Int
+    ) -> [PlutusVersion: CostModel] {
+        Dictionary(uniqueKeysWithValues: [PlutusVersion.v1, .v2, .v3].map {
+            ($0, model.running($0, protocolMajorVersion: protocolMajorVersion))
+        })
     }
 
     /// Derive cost models from protocol parameters.
@@ -89,9 +142,10 @@ public struct PhaseTwo: @unchecked Sendable {
     ) throws {
         self.protocolMajorVersion = Int(protocolParameters.protocolVersion.major)
         self.slotTimeline = slotTimeline
+        self.transactionLimit = protocolParameters.maxTxExecutionUnits
         if let version {
             let model = try CostModel.fromProtocolParams(protocolParameters, version: version)
-            self.costModels = [.v1: model, .v2: model, .v3: model]
+            self.costModels = Self.everyVersion(model, protocolMajorVersion: protocolMajorVersion)
             return
         }
         var models: [PlutusVersion: CostModel] = [:]
@@ -116,80 +170,95 @@ public struct PhaseTwo: @unchecked Sendable {
     /// - Parameters:
     ///   - transaction: The transaction whose scripts to evaluate.
     ///   - resolvedInputs: All transaction inputs resolved to UTxOs (including reference inputs).
+    ///   - enforcingDeclaredUnits: Whether each script may spend only what its
+    ///     redeemer declares, as on chain. Leave it out to find out what to
+    ///     declare: each script then has a whole transaction's budget, and
+    ///     ``RedeemerResult/exceedsDeclaredUnits`` tells the ones that spent
+    ///     more than they declare. With a placeholder cost model there is no
+    ///     budget to enforce either way.
     /// - Returns: `PhaseTwoResult` with per-redeemer outcomes.
     public func evaluate(
         transaction: Transaction,
-        resolvedInputs: [UTxO]
+        resolvedInputs: [UTxO],
+        enforcingDeclaredUnits: Bool = false
     ) async throws -> PhaseTwoResult {
-        let costModels = self.costModels
-        let protocolMajorVersion = self.protocolMajorVersion
-        let slotTimeline = self.slotTimeline
         let redeemers = Self.redeemers(of: transaction)
+        let index = TransactionIndex(transaction: transaction, resolvedInputs: resolvedInputs)
+        var preparation = preparation(index)
 
-        // Check upfront if any spending inputs are missing (e.g., already spent on-chain).
-        let sortedInputs = transaction.transactionBody.inputs.asArray.sorted {
-            if $0.transactionId.payload != $1.transactionId.payload {
-                return $0.transactionId.payload.lexicographicallyPrecedes($1.transactionId.payload)
-            }
-            return $0.index < $1.index
+        // Redeemers with the same pointer are one to the ledger, so run the
+        // last of them and give the others its result.
+        var last: [TransactionIndex.Pointer: Int] = [:]
+        for (position, redeemer) in redeemers.enumerated() {
+            if let tag = redeemer.tag { last[.init(tag: tag, index: redeemer.index)] = position }
+        }
+        func position(_ redeemer: Redeemer, _ position: Int) -> Int {
+            redeemer.tag.flatMap { last[.init(tag: $0, index: redeemer.index)] } ?? position
         }
 
-        var unresolvableIndices = Set<Int>()
-        for (arrayIndex, redeemer) in redeemers.enumerated() where redeemer.tag == .spend {
-            guard redeemer.index < sortedInputs.count else { continue }
-            let spentInput = sortedInputs[redeemer.index]
-            let isResolved = resolvedInputs.contains {
-                $0.input.transactionId.payload == spentInput.transactionId.payload
-                && $0.input.index == spentInput.index
-            }
-            if !isResolved {
-                unresolvableIndices.insert(arrayIndex)
-            }
-        }
-
-        let results: [RedeemerResult] = try await withThrowingTaskGroup(of: RedeemerResult.self) { group in
-            for (index, redeemer) in redeemers.enumerated() {
-                if unresolvableIndices.contains(index) {
-                    // Skip evaluation; will add error result below
-                    continue
+        // Scripts are prepared one after another, sharing what they have in
+        // common, and then run at the same time.
+        var results = [RedeemerResult?](repeating: nil, count: redeemers.count)
+        var prepared: [(position: Int, script: PreparedScript)] = []
+        for (current, redeemer) in redeemers.enumerated() where position(redeemer, current) == current {
+            try Task.checkCancellation()
+            do {
+                if redeemer.tag == .spend, index.inputs.indices.contains(redeemer.index),
+                    index.resolve(index.inputs[redeemer.index]) == nil {
+                    throw MachineError.typeError(
+                        "Unresolved spent input for spend redeemer[\(current)]: could not find UTxO "
+                        + "for input \(index.inputs[redeemer.index].description)")
                 }
+                prepared.append((current, try preparation.prepare(redeemer)))
+            } catch {
+                results[current] = RedeemerResult(
+                    index: current, passed: false, remainingBudget: .restricted, logs: [],
+                    error: preparationError(error), declaredUnits: redeemer.exUnits)
+            }
+        }
+
+        try await withThrowingTaskGroup(of: RedeemerResult.self) { group in
+            for (position, script) in prepared {
                 group.addTask {
-                    await evaluateSingleScript(
-                        redeemer: redeemer,
-                        index: index,
-                        transaction: transaction,
-                        resolvedInputs: resolvedInputs,
-                        costModels: costModels,
-                        protocolMajorVersion: protocolMajorVersion,
-                        slotTimeline: slotTimeline
-                    )
+                    try Task.checkCancellation()
+                    return run(script, index: position, enforcingDeclaredUnits: enforcingDeclaredUnits)
                 }
             }
-            var collected = [RedeemerResult]()
-            for try await result in group {
-                collected.append(result)
-            }
-
-            // Add error results for unresolvable spending redeemers
-            for (arrayIndex, redeemer) in redeemers.enumerated() where unresolvableIndices.contains(arrayIndex) {
-                var inputRef = "?"
-                if redeemer.index < sortedInputs.count {
-                    inputRef = sortedInputs[redeemer.index].description
-                }
-                let err = MachineError.typeError("Unresolved spent input for spend redeemer[\(arrayIndex)]: could not find UTxO for input \(inputRef)")
-                collected.append(RedeemerResult(
-                    index: arrayIndex,
-                    passed: false,
-                    remainingBudget: .restricted,
-                    logs: [],
-                    error: err
-                ))
-            }
-
-            return collected.sorted { $0.index < $1.index }
+            for try await result in group { results[result.index] = result }
         }
 
-        return PhaseTwoResult(redeemers: results)
+        var exceedsLimit = false
+        if enforcingDeclaredUnits, let transactionLimit {
+            let declared = last.values.compactMap { redeemers[$0].exUnits }
+                .reduce(ExecutionUnits(mem: 0, steps: 0), +)
+            exceedsLimit = UInt64(clamping: declared.mem) > transactionLimit.memory
+                || UInt64(clamping: declared.steps) > transactionLimit.steps
+        }
+        return PhaseTwoResult(
+            redeemers: redeemers.enumerated().compactMap { current, redeemer in
+                results[position(redeemer, current)].map { $0.at(current, declaring: redeemer.exUnits) }
+            },
+            missingRedeemers: try index.missingRedeemers(),
+            unresolvedInputs: index.inputs.filter { index.resolve($0) == nil },
+            isMarkedValid: transaction.valid,
+            exceedsTransactionLimit: exceedsLimit
+        )
+    }
+
+    /// What it takes to prepare the scripts of a transaction.
+    func preparation(_ index: TransactionIndex) -> ScriptPreparation {
+        ScriptPreparation(
+            index: index, costModels: costModels, protocolMajorVersion: protocolMajorVersion,
+            slotTimeline: slotTimeline)
+    }
+}
+
+private extension RedeemerResult {
+    /// This result for the redeemer at `index`.
+    func at(_ index: Int, declaring units: ExecutionUnits?) -> RedeemerResult {
+        RedeemerResult(
+            index: index, passed: passed, remainingBudget: remainingBudget, logs: logs, error: error,
+            budgetMeasured: budgetMeasured, consumedBudget: consumedBudget, declaredUnits: units)
     }
 }
 
@@ -244,95 +313,110 @@ extension PhaseTwo {
         transaction: Transaction,
         resolvedInputs: [UTxO]
     ) throws -> PreparedScript {
-        try prepareSingleScript(
-            redeemer: redeemer, transaction: transaction, resolvedInputs: resolvedInputs,
-            costModels: costModels, protocolMajorVersion: protocolMajorVersion,
-            slotTimeline: slotTimeline
+        var preparation = preparation(
+            TransactionIndex(transaction: transaction, resolvedInputs: resolvedInputs))
+        return try preparation.prepare(redeemer)
+    }
+}
+
+/// Prepares the scripts of one transaction. A script that several redeemers
+/// run is decoded once, and the part of the script context that all scripts of
+/// a Plutus version share is built once.
+struct ScriptPreparation {
+    let index: TransactionIndex
+    let costModels: [PlutusVersion: CostModel]
+    let protocolMajorVersion: Int
+    let slotTimeline: SlotTimeline?
+
+    private var programs: [Data: Result<NamedDeBruijnProgram, any Error>] = [:]
+    private var transactionInfos: [PlutusVersion: Result<PlutusData, any Error>] = [:]
+
+    init(
+        index: TransactionIndex, costModels: [PlutusVersion: CostModel],
+        protocolMajorVersion: Int, slotTimeline: SlotTimeline?
+    ) {
+        self.index = index
+        self.costModels = costModels
+        self.protocolMajorVersion = protocolMajorVersion
+        self.slotTimeline = slotTimeline
+    }
+
+    /// How many scripts were decoded and transaction infos built.
+    var work: (programs: Int, transactionInfos: Int) { (programs.count, transactionInfos.count) }
+
+    mutating func prepare(_ redeemer: Redeemer) throws -> PreparedScript {
+        let (hash, bytes, version) = try index.script(for: redeemer)
+        let protocolMajorVersion = protocolMajorVersion
+        let decoded = programs[hash] ?? Result {
+            let program = try FlatDecoder().decode(extractFlatBytes(from: bytes, version: version))
+            try checkAvailability(
+                of: program, version: version, protocolMajorVersion: protocolMajorVersion)
+            return program
+        }
+        programs[hash] = decoded
+        let program = try decoded.get()
+
+        let builder = ScriptContextBuilder(
+            protocolMajorVersion: protocolMajorVersion, slotTimeline: slotTimeline)
+        let datum = try index.datum(for: redeemer)
+        let info = transactionInfos[version] ?? Result {
+            try builder.transactionInfo(index, version: version)
+        }
+        transactionInfos[version] = info
+        let scriptContext = try builder.context(
+            info: info.get(),
+            purpose: index.purpose(
+                tag: redeemer.tag, index: redeemer.index, caller: "buildScriptContext"),
+            version: version, redeemer: redeemer.data, datum: datum)
+        let applied = try apply(
+            program, to: redeemer, datum: datum, scriptContext: scriptContext, version: version)
+
+        // Cost the script with the model for its own language version.
+        guard let costModel = costModels[version] else {
+            throw MachineError.typeError(
+                "no cost model available for \(version); the chain's protocol parameters "
+                + "carry none for that Plutus version."
+            )
+        }
+        return PreparedScript(
+            redeemer: redeemer, version: version, program: program,
+            scriptContext: scriptContext, applied: applied, costModel: costModel
         )
     }
 }
 
-private func prepareSingleScript(
-    redeemer: Redeemer,
-    transaction: Transaction,
-    resolvedInputs: [UTxO],
-    costModels: [PlutusVersion: CostModel],
-    protocolMajorVersion: Int,
-    slotTimeline: SlotTimeline?
-) throws -> PreparedScript {
-    let (scriptData, version) = try findScript(
-        for: redeemer, in: transaction, resolvedInputs: resolvedInputs
-    )
-    let flatBytes = try extractFlatBytes(from: scriptData)
-    let program = try FlatDecoder().decode(flatBytes)
-    let scriptContext = try buildScriptContext(
-        for: redeemer, transaction: transaction,
-        resolvedInputs: resolvedInputs, version: version,
-        protocolMajorVersion: protocolMajorVersion, slotTimeline: slotTimeline
-    )
-    let applied = try applyArguments(
-        program: program, redeemer: redeemer, scriptContext: scriptContext,
-        transaction: transaction, resolvedInputs: resolvedInputs, version: version
-    )
-    // Cost the script with the model for its own language version.
-    guard let costModel = costModels[version] else {
-        throw MachineError.typeError(
-            "no cost model available for \(version); the chain's protocol parameters "
-            + "carry none for that Plutus version."
-        )
-    }
-    return PreparedScript(
-        redeemer: redeemer, version: version, program: program,
-        scriptContext: scriptContext, applied: applied, costModel: costModel
-    )
+/// `error` as the result of a script that could not be prepared.
+private func preparationError(_ error: any Error) -> MachineError {
+    // Anything thrown outside the machine — flat decoding, script lookup,
+    // script-context construction — is not an `error` term being evaluated.
+    // Reporting it as `.evaluationFailure` hides the real cause behind "the
+    // script said no", which is the one thing it does not mean.
+    error as? MachineError
+        ?? .typeError("script could not be prepared for evaluation: \(error)")
 }
 
 // MARK: — Single-script evaluation
 
-private func evaluateSingleScript(
-    redeemer: Redeemer,
-    index: Int,
-    transaction: Transaction,
-    resolvedInputs: [UTxO],
-    costModels: [PlutusVersion: CostModel],
-    protocolMajorVersion: Int,
-    slotTimeline: SlotTimeline?
-) async -> RedeemerResult {
-    let prepared: PreparedScript
-    do {
-        prepared = try prepareSingleScript(
-            redeemer: redeemer, transaction: transaction, resolvedInputs: resolvedInputs,
-            costModels: costModels, protocolMajorVersion: protocolMajorVersion,
-            slotTimeline: slotTimeline
-        )
-    } catch let err as MachineError {
-        return RedeemerResult(index: index, passed: false,
-                              remainingBudget: .restricted,
-                              logs: [], error: err)
-    } catch {
-        // Anything thrown outside the machine — flat decoding, script lookup,
-        // script-context construction — is not an `error` term being
-        // evaluated. Reporting it as `.evaluationFailure` hides the real
-        // cause behind "the script said no", which is the one thing it does
-        // not mean.
-        return RedeemerResult(index: index, passed: false,
-                              remainingBudget: .restricted,
-                              logs: [],
-                              error: .typeError("script could not be prepared for evaluation: \(error)"))
-    }
-
+private func run(
+    _ script: PreparedScript, index: Int, enforcingDeclaredUnits: Bool
+) -> RedeemerResult {
     // An approximate cost model cannot decide budget exhaustion — it
     // reports correct scripts as out of budget. The prepared machine runs
     // unmetered then, and `budgetMeasured` says so.
-    var machine = prepared.machine()
-    let evaluation = machine.evaluate(prepared.applied)
-    let error: MachineError?
-    if case .failure(let failure) = evaluation.outcome { error = failure } else { error = nil }
-    return RedeemerResult(index: index, passed: evaluation.succeeded,
-                          remainingBudget: evaluation.remainingBudget,
-                          logs: evaluation.logs, error: error,
-                          budgetMeasured: prepared.budgetMeasured,
-                          consumedBudget: evaluation.consumedBudget)
+    var machine = script.machine()
+    if enforcingDeclaredUnits, script.budgetMeasured {
+        let units = script.redeemer.exUnits
+        machine = CEKMachine(
+            budget: ExBudget(cpu: units?.steps ?? 0, mem: units?.mem ?? 0),
+            costModel: script.costModel)
+    }
+    let error = machine.failure(running: script.applied, requiringUnit: script.version == .v3)
+    return RedeemerResult(index: index, passed: error == nil,
+                          remainingBudget: machine.remainingBudget,
+                          logs: machine.logs, error: error,
+                          budgetMeasured: script.budgetMeasured,
+                          consumedBudget: machine.consumedBudget,
+                          declaredUnits: script.redeemer.exUnits)
 }
 
 // MARK: — Script lookup
@@ -345,172 +429,24 @@ public func findScript(
     in transaction: Transaction,
     resolvedInputs: [UTxO]
 ) throws -> (Data, PlutusVersion) {
-    let witnesses = transaction.transactionWitnessSet
-    let body = transaction.transactionBody
-
-    // Collect all available scripts with their hashes and versions.
-    var scriptMap = [Data: (Data, PlutusVersion)]()
-
-    // From witness set
-    if let v1Scripts = witnesses.plutusV1Script {
-        for script in v1Scripts.asList {
-            let hash = try plutusScriptHash(script: .plutusV1Script(script))
-            scriptMap[hash.payload] = (script.data, .v1)
-        }
-    }
-    if let v2Scripts = witnesses.plutusV2Script {
-        for script in v2Scripts.asList {
-            let hash = try plutusScriptHash(script: .plutusV2Script(script))
-            scriptMap[hash.payload] = (script.data, .v2)
-        }
-    }
-    if let v3Scripts = witnesses.plutusV3Script {
-        for script in v3Scripts.asList {
-            let hash = try plutusScriptHash(script: .plutusV3Script(script))
-            scriptMap[hash.payload] = (script.data, .v3)
-        }
-    }
-
-    // From reference scripts on resolved inputs
-    for utxo in resolvedInputs {
-        if let scriptType = utxo.output.script {
-            switch scriptType {
-            case .plutusV1Script(let s):
-                let hash = try plutusScriptHash(script: .plutusV1Script(s))
-                scriptMap[hash.payload] = (s.data, .v1)
-            case .plutusV2Script(let s):
-                let hash = try plutusScriptHash(script: .plutusV2Script(s))
-                scriptMap[hash.payload] = (s.data, .v2)
-            case .plutusV3Script(let s):
-                let hash = try plutusScriptHash(script: .plutusV3Script(s))
-                scriptMap[hash.payload] = (s.data, .v3)
-            case .nativeScript:
-                break // Not a Plutus script
-            }
-        }
-    }
-
-    // Determine which script hash this redeemer refers to.
-    let targetHash: Data
-    switch redeemer.tag {
-    case .spend:
-        // Redeemer index refers to the sorted position in the tx inputs
-        let sortedInputs = body.inputs.asArray.sorted {
-            if $0.transactionId.payload != $1.transactionId.payload {
-                return $0.transactionId.payload.lexicographicallyPrecedes($1.transactionId.payload)
-            }
-            return $0.index < $1.index
-        }
-        guard redeemer.index < sortedInputs.count else {
-            throw MachineError.typeError("findScript: spend redeemer index \(redeemer.index) out of range")
-        }
-        let spentInput = sortedInputs[redeemer.index]
-        // Find the UTxO for this input and extract the script hash from its address
-        guard let utxo = resolvedInputs.first(where: {
-            $0.input.transactionId.payload == spentInput.transactionId.payload
-            && $0.input.index == spentInput.index
-        }) else {
-            throw MachineError.typeError("findScript: could not resolve input for spend redeemer")
-        }
-        guard case .scriptHash(let sh) = utxo.output.address.paymentPart else {
-            throw MachineError.typeError("findScript: spent input address is not a script address")
-        }
-        targetHash = sh.payload
-
-    case .mint:
-        // Redeemer index refers to the sorted position of policy IDs in the mint field
-        guard let mint = body.mint else {
-            throw MachineError.typeError("findScript: mint redeemer but no mint field in tx body")
-        }
-        let sortedPolicies = mint.data.keys.sorted {
-            $0.payload.lexicographicallyPrecedes($1.payload)
-        }
-        guard redeemer.index < sortedPolicies.count else {
-            throw MachineError.typeError("findScript: mint redeemer index \(redeemer.index) out of range")
-        }
-        targetHash = sortedPolicies[redeemer.index].payload
-
-    case .reward:
-        // The index counts through the withdrawals in the ledger's reward
-        // account order, which puts script credentials before key ones.
-        let entries = orderedWithdrawalCredentials(body.withdrawals)
-        guard redeemer.index < entries.count else {
-            throw MachineError.typeError(
-                "findScript: reward redeemer index \(redeemer.index) out of range")
-        }
-        let credential = entries[redeemer.index]
-        guard credential.isScript else {
-            throw MachineError.typeError(
-                "findScript: reward redeemer points at a key-credential withdrawal, "
-                + "which needs a signature rather than a script")
-        }
-        targetHash = credential.hash
-
-    case .cert:
-        // The index counts through the certificates in the order the
-        // transaction lists them.
-        let certificates = body.certificates?.asList ?? []
-        guard redeemer.index < certificates.count else {
-            throw MachineError.typeError(
-                "findScript: certificate redeemer index \(redeemer.index) out of range")
-        }
-        guard let hash = certificateScriptHash(certificates[redeemer.index]) else {
-            throw MachineError.typeError(
-                "findScript: certificate \(redeemer.index) is not witnessed by a script, "
-                + "so it needs a signature rather than a redeemer")
-        }
-        targetHash = hash
-
-    case .voting:
-        let voters = orderedVoters(body.votingProcedures)
-        guard redeemer.index < voters.count else {
-            throw MachineError.typeError(
-                "findScript: vote redeemer index \(redeemer.index) out of range")
-        }
-        guard let hash = voterScriptHash(voters[redeemer.index]) else {
-            throw MachineError.typeError(
-                "findScript: vote redeemer points at a key-credential voter, which needs a "
-                + "signature rather than a script")
-        }
-        targetHash = hash
-
-    case .proposing:
-        // A proposal is witnessed by the guardrails script the constitution
-        // names, which the proposal itself carries as its policy hash.
-        let proposals = body.proposalProcedures?.elementsOrdered ?? []
-        guard redeemer.index < proposals.count else {
-            throw MachineError.typeError(
-                "findScript: proposal redeemer index \(redeemer.index) out of range")
-        }
-        guard let hash = proposalPolicyHash(proposals[redeemer.index]) else {
-            throw MachineError.typeError(
-                "findScript: proposal \(redeemer.index) names no guardrails script, so no "
-                + "script runs for it")
-        }
-        targetHash = hash
-
-    case .none:
-        throw MachineError.typeError("findScript: redeemer has no purpose tag")
-    }
-
-    guard let found = scriptMap[targetHash] else {
-        throw MachineError.typeError("findScript: no script found matching hash \(targetHash.map { String(format: "%02x", $0) }.joined())")
-    }
-    return found
+    let script = try TransactionIndex(transaction: transaction, resolvedInputs: resolvedInputs)
+        .script(for: redeemer)
+    return (script.bytes, script.version)
 }
 
 /// The script hash a certificate is witnessed by, or `nil` when it needs a
 /// signature instead.
 ///
 /// Only the credential the certificate acts on can be a script; a pool
-/// certificate is always key-witnessed, and a registration needs no witness at
-/// all.
-private func certificateScriptHash(_ certificate: Certificate) -> Data? {
+/// certificate is always key-witnessed. The old registration without a deposit
+/// needs no witness at all, while the one that names its deposit does.
+func certificateScriptHash(_ certificate: Certificate) -> Data? {
     func scriptHash(of credential: some SwiftCardanoCore.Credential) -> Data? {
         guard case .scriptHash(let hash) = credential.credential else { return nil }
         return hash.payload
     }
     switch certificate {
+        case .register(let cert): return scriptHash(of: cert.stakeCredential)
         case .stakeDeregistration(let cert): return scriptHash(of: cert.stakeCredential)
         case .unregister(let cert): return scriptHash(of: cert.stakeCredential)
         case .stakeDelegation(let cert): return scriptHash(of: cert.stakeCredential)
@@ -524,14 +460,14 @@ private func certificateScriptHash(_ certificate: Certificate) -> Data? {
         case .updateDRep(let cert): return scriptHash(of: cert.drepCredential)
         case .authCommitteeHot(let cert): return scriptHash(of: cert.committeeColdCredential)
         case .resignCommitteeCold(let cert): return scriptHash(of: cert.committeeColdCredential)
-        case .stakeRegistration, .register, .poolRegistration, .poolRetirement,
+        case .stakeRegistration, .poolRegistration, .poolRetirement,
              .genesisKeyDelegation, .moveInstantaneousRewards:
             return nil
     }
 }
 
 /// The script hash a voter votes with, or `nil` when the voter signs instead.
-private func voterScriptHash(_ voter: Voter) -> Data? {
+func voterScriptHash(_ voter: Voter) -> Data? {
     switch voter.credential {
         case .constitutionalCommitteeHotScriptHash(let hash): return hash.payload
         case .drepScriptHash(let hash): return hash.payload
@@ -540,7 +476,7 @@ private func voterScriptHash(_ voter: Voter) -> Data? {
 }
 
 /// The guardrails script a proposal is checked against, when it names one.
-private func proposalPolicyHash(_ proposal: ProposalProcedure) -> Data? {
+func proposalPolicyHash(_ proposal: ProposalProcedure) -> Data? {
     switch proposal.govAction {
         case .parameterChangeAction(let action): return action.policyHash?.payload
         case .treasuryWithdrawalsAction(let action): return action.policyHash?.payload
@@ -554,24 +490,38 @@ private func proposalPolicyHash(_ proposal: ProposalProcedure) -> Data? {
 
 /// Extract the flat-encoded script bytes from a CBOR-wrapped script envelope.
 /// `PlutusV*Script.data` is a single CBOR bytestring wrapping the flat bytes.
-public func extractFlatBytes(from scriptData: Data) throws -> Data {
-    // The script data is CBOR-encoded: a single CBOR bytestring containing flat bytes.
-    // Decode one CBOR layer to get the inner bytes.
-    guard scriptData.count > 1 else { return scriptData }
-
-    // CBOR major type 2 (byte string) check:
-    // If the first byte's major type is 2 (0x40..0x5f), this is CBOR-wrapped.
-    let firstByte = scriptData[scriptData.startIndex]
-    let majorType = (firstByte & 0xE0) >> 5
-    if majorType == 2 {
-        // Decode the CBOR bytestring
-        let primitive = try Primitive.fromCBOR(data: scriptData)
-        if case .bytes(let innerBytes) = primitive {
-            return innerBytes
-        }
+///
+/// - Parameter version: The script's Plutus version. The ledger refuses bytes
+///   after the envelope from V3 on, and ignores them before. Without a version
+///   they are ignored.
+/// - Throws: When the data does not start with a CBOR byte string of a definite
+///   length, which is the only form the ledger reads.
+public func extractFlatBytes(from scriptData: Data, version: PlutusVersion? = nil) throws -> Data {
+    let bytes = scriptData[...]
+    guard let first = bytes.first, first >> 5 == 2 else {
+        throw MachineError.typeError("the script is not wrapped in a CBOR byte string")
     }
-    // If not CBOR-wrapped, return as-is (already flat bytes)
-    return scriptData
+    var contents = bytes.dropFirst()
+    let additional = first & 0x1F
+    var length = UInt64(additional)
+    if additional >= 24 {
+        guard additional <= 27 else {
+            throw MachineError.typeError("the script's CBOR byte string has no definite length")
+        }
+        let width = 1 << Int(additional - 24)
+        guard contents.count >= width else {
+            throw MachineError.typeError("the script's CBOR byte string is cut short")
+        }
+        length = contents.prefix(width).reduce(0) { $0 << 8 | UInt64($1) }
+        contents = contents.dropFirst(width)
+    }
+    guard length <= UInt64(contents.count) else {
+        throw MachineError.typeError("the script's CBOR byte string is cut short")
+    }
+    guard version != .v3 || length == UInt64(contents.count) else {
+        throw MachineError.typeError("the script has bytes after its CBOR byte string")
+    }
+    return Data(contents.prefix(Int(length)))
 }
 
 // MARK: — Script context construction
@@ -586,137 +536,15 @@ public func buildScriptContext(
     protocolMajorVersion: Int,
     slotTimeline: SlotTimeline?
 ) throws -> PlutusData {
+    let index = TransactionIndex(transaction: transaction, resolvedInputs: resolvedInputs)
     let builder = ScriptContextBuilder(
         protocolMajorVersion: protocolMajorVersion, slotTimeline: slotTimeline
     )
-    let body = transaction.transactionBody
-
-    switch redeemer.tag {
-    case .spend:
-        let sortedInputs = body.inputs.asArray.sorted {
-            if $0.transactionId.payload != $1.transactionId.payload {
-                return $0.transactionId.payload.lexicographicallyPrecedes($1.transactionId.payload)
-            }
-            return $0.index < $1.index
-        }
-        guard redeemer.index < sortedInputs.count else {
-            throw MachineError.typeError("buildScriptContext: spend index out of range")
-        }
-        let spentInput = sortedInputs[redeemer.index]
-        if version == .v3 {
-            // V3 carries the datum inside the context's ScriptInfo rather than
-            // passing it as a separate argument.
-            let datum = try? findDatum(
-                for: redeemer, transaction: transaction, resolvedInputs: resolvedInputs
-            )
-            return try builder.spendingContextV3(
-                transaction: transaction,
-                spentInput: spentInput,
-                resolvedInputs: resolvedInputs,
-                redeemer: redeemer.data,
-                datum: datum
-            )
-        }
-        return try builder.spendingContext(
-            transaction: transaction,
-            spentInput: spentInput,
-            resolvedInputs: resolvedInputs,
-            version: version
-        )
-
-    case .mint:
-        guard let mint = body.mint else {
-            throw MachineError.typeError("buildScriptContext: mint redeemer but no mint field")
-        }
-        let sortedPolicies = mint.data.keys.sorted {
-            $0.payload.lexicographicallyPrecedes($1.payload)
-        }
-        guard redeemer.index < sortedPolicies.count else {
-            throw MachineError.typeError("buildScriptContext: mint index out of range")
-        }
-        let policyId = sortedPolicies[redeemer.index].payload
-        if version == .v3 {
-            return try builder.mintingContextV3(
-                transaction: transaction,
-                resolvedInputs: resolvedInputs,
-                policyId: policyId,
-                redeemer: redeemer.data
-            )
-        }
-        return try builder.mintingContext(
-            transaction: transaction,
-            resolvedInputs: resolvedInputs,
-            policyId: policyId,
-            version: version
-        )
-
-    case .reward:
-        let entries = orderedWithdrawalCredentials(body.withdrawals)
-        guard redeemer.index < entries.count else {
-            throw MachineError.typeError("buildScriptContext: reward index out of range")
-        }
-        let credential = entries[redeemer.index]
-        if version == .v3 {
-            return try builder.rewardingContextV3(
-                transaction: transaction,
-                resolvedInputs: resolvedInputs,
-                stakeCredentialHash: credential.hash,
-                isScript: credential.isScript,
-                redeemer: redeemer.data
-            )
-        }
-        return try builder.rewardingContext(
-            transaction: transaction,
-            resolvedInputs: resolvedInputs,
-            stakeCredentialHash: credential.hash,
-            isScript: credential.isScript,
-            version: version
-        )
-
-    case .cert:
-        if version == .v3 {
-            return try builder.certifyingContextV3(
-                transaction: transaction,
-                resolvedInputs: resolvedInputs,
-                certificateIndex: redeemer.index,
-                redeemer: redeemer.data
-            )
-        }
-        return try builder.certifyingContext(
-            transaction: transaction,
-            resolvedInputs: resolvedInputs,
-            certificateIndex: redeemer.index,
-            version: version
-        )
-
-    case .voting:
-        guard version == .v3 else {
-            throw MachineError.typeError(
-                "buildScriptContext: voting is a Conway purpose, which PlutusV1 and V2 cannot see")
-        }
-        return try builder.votingContextV3(
-            transaction: transaction,
-            resolvedInputs: resolvedInputs,
-            voterIndex: redeemer.index,
-            redeemer: redeemer.data
-        )
-
-    case .proposing:
-        guard version == .v3 else {
-            throw MachineError.typeError(
-                "buildScriptContext: proposing is a Conway purpose, which PlutusV1 and V2 "
-                + "cannot see")
-        }
-        return try builder.proposingContextV3(
-            transaction: transaction,
-            resolvedInputs: resolvedInputs,
-            proposalIndex: redeemer.index,
-            redeemer: redeemer.data
-        )
-
-    case .none:
-        throw MachineError.typeError("buildScriptContext: redeemer has no purpose tag")
-    }
+    return try builder.context(
+        info: builder.transactionInfo(index, version: version),
+        purpose: index.purpose(
+            tag: redeemer.tag, index: redeemer.index, caller: "buildScriptContext"),
+        version: version, redeemer: redeemer.data, datum: index.datum(for: redeemer))
 }
 
 // MARK: — Argument application
@@ -731,97 +559,32 @@ public func applyArguments(
     resolvedInputs: [UTxO],
     version: PlutusVersion
 ) throws -> NamedDeBruijnProgram {
-    var term = program.term
+    let index = TransactionIndex(transaction: transaction, resolvedInputs: resolvedInputs)
+    return try apply(
+        program, to: redeemer,
+        datum: version == .v3 ? nil : index.datum(for: redeemer),
+        scriptContext: scriptContext, version: version)
+}
 
+private func apply(
+    _ program: NamedDeBruijnProgram, to redeemer: Redeemer, datum: PlutusData?,
+    scriptContext: PlutusData, version: PlutusVersion
+) throws -> NamedDeBruijnProgram {
+    var arguments: [PlutusData] = []
     // A V3 script takes exactly one argument: the ScriptContext. Both the
     // redeemer and (for spending scripts) the datum live inside it. Passing
     // them separately, as V1/V2 require, over-applies the script.
-    if version == .v3 {
-        let ctxTerm = Term<NamedDeBruijn>.constant(.data(scriptContext))
-        return NamedDeBruijnProgram(
-            version: program.version,
-            term: .apply(function: term, argument: ctxTerm)
-        )
-    }
-
-    // For V1/V2 spending scripts, prepend datum as the first argument
-    if redeemer.tag == .spend {
-        let datum = try findDatum(
-            for: redeemer, transaction: transaction, resolvedInputs: resolvedInputs
-        )
-        let datumTerm = Term<NamedDeBruijn>.constant(.data(datum))
-        term = .apply(function: term, argument: datumTerm)
-    }
-
-    // Apply redeemer
-    let redeemerTerm = Term<NamedDeBruijn>.constant(.data(redeemer.data))
-    term = .apply(function: term, argument: redeemerTerm)
-
-    // Apply script context
-    let ctxTerm = Term<NamedDeBruijn>.constant(.data(scriptContext))
-    term = .apply(function: term, argument: ctxTerm)
-
-    return NamedDeBruijnProgram(version: program.version, term: term)
-}
-
-// MARK: — Datum resolution
-
-/// Find the datum for a spending redeemer by checking inline datums on the spent UTxO
-/// or looking up the datum hash in the transaction witness set.
-private func findDatum(
-    for redeemer: Redeemer,
-    transaction: Transaction,
-    resolvedInputs: [UTxO]
-) throws -> PlutusData {
-    let body = transaction.transactionBody
-    let sortedInputs = body.inputs.asArray.sorted {
-        if $0.transactionId.payload != $1.transactionId.payload {
-            return $0.transactionId.payload.lexicographicallyPrecedes($1.transactionId.payload)
-        }
-        return $0.index < $1.index
-    }
-    guard redeemer.index < sortedInputs.count else {
-        throw MachineError.typeError("findDatum: spend index out of range")
-    }
-    let spentInput = sortedInputs[redeemer.index]
-    guard let utxo = resolvedInputs.first(where: {
-        $0.input.transactionId.payload == spentInput.transactionId.payload
-        && $0.input.index == spentInput.index
-    }) else {
-        throw MachineError.typeError("findDatum: could not resolve spent input")
-    }
-
-    // Check for inline datum (Babbage+)
-    if let datumOption = utxo.output.datumOption {
-        switch datumOption.datum {
-        case .data(let pd):
-            return pd
-        case .datumHash(let dh):
-            // Inline datum option contains a hash — fall through to hash lookup
-            if let witnessData = transaction.transactionWitnessSet.plutusData {
-                for pd in witnessData.asList {
-                    let pdHash = try datumHash(datum: Datum.plutusData(pd))
-                    if pdHash.payload == dh.payload {
-                        return pd
-                    }
-                }
+    if version != .v3 {
+        if redeemer.tag == .spend {
+            guard let datum else {
+                throw MachineError.typeError("findDatum: no datum attached to spent UTxO")
             }
-            throw MachineError.typeError("findDatum: datum hash from datumOption not found in witness set")
+            arguments.append(datum)
         }
+        arguments.append(redeemer.data)
     }
-
-    // Check for datum hash — look it up in the witness set's plutusData
-    if let dh = utxo.output.datumHash {
-        if let witnessData = transaction.transactionWitnessSet.plutusData {
-            for pd in witnessData.asList {
-                let pdHash = try datumHash(datum: Datum.plutusData(pd))
-                if pdHash.payload == dh.payload {
-                    return pd
-                }
-            }
-        }
-        throw MachineError.typeError("findDatum: datum hash \(dh.payload.map { String(format: "%02x", $0) }.joined()) not found in witness set")
-    }
-
-    throw MachineError.typeError("findDatum: no datum attached to spent UTxO")
+    arguments.append(scriptContext)
+    return NamedDeBruijnProgram(
+        version: program.version,
+        term: arguments.reduce(program.term) { .apply(function: $0, argument: .constant(.data($1))) })
 }

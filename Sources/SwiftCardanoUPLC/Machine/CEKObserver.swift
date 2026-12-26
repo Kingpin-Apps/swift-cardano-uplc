@@ -69,6 +69,10 @@ public enum CEKEvent: Sendable {
 /// The outcome of ``CEKMachine/evaluate(_:)``: whether the script succeeded,
 /// with its traces and budget either way.
 public struct CEKEvaluation: Sendable {
+    /// The result as a term, or why there is none.
+    ///
+    /// ``MachineError/resultTooLarge(limit:)`` is the one error here that is
+    /// not the script's: it passed, with a result too large to write out.
     public let outcome: Result<Term<NamedDeBruijn>, MachineError>
     /// Every trace message emitted, up to the failure if there was one.
     public let logs: [String]
@@ -77,8 +81,11 @@ public struct CEKEvaluation: Sendable {
     /// The budget left; negative in a dimension the script ran out of.
     public let remainingBudget: ExBudget
 
+    /// Whether the script succeeded, whatever the size of its result.
     public var succeeded: Bool {
-        if case .success = outcome { return true }
-        return false
+        switch outcome {
+        case .success, .failure(.resultTooLarge): return true
+        case .failure: return false
+        }
     }
 }

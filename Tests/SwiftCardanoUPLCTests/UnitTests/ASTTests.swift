@@ -97,7 +97,7 @@ struct DeBruijnConversionTests {
         let converter = DeBruijnConverter()
         let dbProgram = try converter.convert(program)
         if case .lambda(_, let body) = dbProgram.term,
-           case .var(let idx) = body {
+           case .var(let idx) = body.value {
             #expect(idx.index == 1)
         } else {
             Issue.record("Expected .lambda(_, .var(DeBruijn(1)))")
@@ -230,7 +230,7 @@ struct ParserTests {
         var parser = UPLCParser()
         let program = try parser.parse(source)
         if case .lambda(let param, let body) = program.term,
-           case .var(let v) = body {
+           case .var(let v) = body.value {
             #expect(param.text == "x")
             #expect(v.text == "x")
         } else {
@@ -243,8 +243,8 @@ struct ParserTests {
         var parser = UPLCParser()
         let program = try parser.parse(source)
         if case .apply(let f, _) = program.term,
-           case .apply(let inner, _) = f,
-           case .builtin(.addInteger) = inner {
+           case .apply(let inner, _) = f.value,
+           case .builtin(.addInteger) = inner.value {
             // Structure is correct
         } else {
             Issue.record("Expected nested apply with builtin addInteger")
@@ -256,7 +256,7 @@ struct ParserTests {
         var parser = UPLCParser()
         let program = try parser.parse(source)
         if case .force(let inner) = program.term,
-           case .builtin(.ifThenElse) = inner {
+           case .builtin(.ifThenElse) = inner.value {
             // pass
         } else {
             Issue.record("Expected force(builtin ifThenElse)")
@@ -268,7 +268,7 @@ struct ParserTests {
         var parser = UPLCParser()
         let program = try parser.parse(source)
         if case .delay(let inner) = program.term,
-           case .constant(.integer(let n)) = inner {
+           case .constant(.integer(let n)) = inner.value {
             #expect(n == 1)
         } else {
             Issue.record("Expected delay(con integer 1)")
@@ -335,8 +335,7 @@ struct PrettyPrinterTests {
         let c = UPLCConstant.list(.integer, [.integer(BigInt(1)), .integer(BigInt(2))])
         let result = pp.printConstant(c)
         #expect(result.contains("list"))
-        #expect(result.contains("integer 1"))
-        #expect(result.contains("integer 2"))
+        #expect(result.contains("[1, 2]"))
     }
 
     @Test func printPair() {
@@ -344,8 +343,7 @@ struct PrettyPrinterTests {
         let c = UPLCConstant.pair(.bool, .integer, .bool(true), .integer(BigInt(42)))
         let result = pp.printConstant(c)
         #expect(result.contains("pair"))
-        #expect(result.contains("bool True"))
-        #expect(result.contains("integer 42"))
+        #expect(result.contains("True, 42"))
     }
 }
 

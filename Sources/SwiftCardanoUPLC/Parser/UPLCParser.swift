@@ -32,70 +32,44 @@ public struct UPLCParser: Sendable {
 
     // MARK: — Tokenizer
 
+    /// Splits the source into words, brackets, commas and string literals.
+    ///
+    /// It goes by Unicode scalar. A `Character` can be several of them, so a
+    /// quote followed by an accent, say, would not be seen to be a quote.
     private func tokenize(_ source: String) -> [String] {
         var tokens = [String]()
-        var current = ""
-        var inLineComment = false
-        var inString = false
-        for ch in source {
-            // Handle line comments (-- to end of line)
-            if inLineComment {
-                if ch == "\n" { inLineComment = false }
-                continue
-            }
-            // Handle quoted strings
-            if inString {
-                current.append(ch)
-                if ch == "\"" {
-                    inString = false
-                    tokens.append(current)
-                    current = ""
+        var current = String.UnicodeScalarView()
+        func endWord() {
+            if !current.isEmpty { tokens.append(String(current)) }
+            current = String.UnicodeScalarView()
+        }
+        var input = source.unicodeScalars.makeIterator()
+        while let scalar = input.next() {
+            switch scalar {
+            case "\"":
+                endWord()
+                current.append(scalar)
+                while let scalar = input.next() {
+                    current.append(scalar)
+                    if scalar == "\"" { break }
+                    // Whatever follows a backslash, it does not end the string.
+                    if scalar == "\\", let escaped = input.next() { current.append(escaped) }
                 }
-                continue
-            }
-            if ch == "\"" {
-                if !current.isEmpty {
-                    tokens.append(current)
-                    current = ""
-                }
-                inString = true
-                current.append(ch)
-                continue
-            }
-            if ch == "-" && current == "-" {
-                // Start of line comment; remove the first "-" we already accumulated
-                current = ""
-                inLineComment = true
-                continue
-            }
-            if ch == "," {
-                if !current.isEmpty {
-                    tokens.append(current)
-                    current = ""
-                }
-                tokens.append(",")
-            } else if ch == "(" || ch == ")" || ch == "[" || ch == "]" {
-                if !current.isEmpty {
-                    tokens.append(current)
-                    current = ""
-                }
-                if ch == "[" {
-                    tokens.append("[")
-                } else if ch == "]" {
-                    tokens.append("]")
-                } else {
-                    tokens.append(String(ch))
-                }
-            } else if ch.isWhitespace || ch.isNewline {
-                if !current.isEmpty {
-                    tokens.append(current)
-                    current = ""
-                }
-            } else {
-                current.append(ch)
+                endWord()
+            case "-" where current.elementsEqual(CollectionOfOne("-")):
+                // A comment, to the end of the line.
+                current = String.UnicodeScalarView()
+                while let scalar = input.next(), scalar != "\n" {}
+            case ",", "(", ")", "[", "]":
+                endWord()
+                tokens.append(String(scalar))
+            case _ where scalar.properties.isWhitespace:
+                endWord()
+            default:
+                current.append(scalar)
             }
         }
-        if !current.isEmpty { tokens.append(current) }
+        endWord()
         return tokens
     }
 
@@ -130,6 +104,9 @@ public struct UPLCParser: Sendable {
     /// recursive descent would.
     private mutating func parseTerm(_ tokens: inout Tokens) throws -> Term<Name> {
         var frames: [ParseFrame] = []
+        // The fields and branches being collected, innermost last, kept out of
+        // the frames so that adding one never copies the others.
+        var children: [[Term<Name>]] = []
         while true {
             var term: Term<Name>
             parse: do {
@@ -190,7 +167,7 @@ public struct UPLCParser: Sendable {
                 case "builtin":
                     tokens.removeFirst()
                     let name = try next(&tokens)
-                    guard let fn = builtinByName(name) else {
+                    guard let fn = builtinsByName[name] else {
                         throw UPLCParseError.unknownBuiltin(name)
                     }
                     try consume(")", in: &tokens)
@@ -201,7 +178,8 @@ public struct UPLCParser: Sendable {
                     let tagStr = try next(&tokens)
                     guard let tag = UInt64(tagStr) else { throw UPLCParseError.unexpectedToken(tagStr) }
                     if tokens.first != ")" {
-                        frames.append(.constr(tag: tag, fields: []))
+                        frames.append(.constr(tag: tag))
+                        children.append([])
                         continue
                     }
                     try consume(")", in: &tokens)
@@ -240,29 +218,30 @@ public struct UPLCParser: Sendable {
                 case .force:
                     try consume(")", in: &tokens)
                     term = .force(term)
-                case .constr(let tag, var fields):
-                    fields.append(term)
+                case .constr(let tag):
+                    children[children.count - 1].append(term)
                     if tokens.first != ")" {
-                        frames.append(.constr(tag: tag, fields: fields))
+                        frames.append(.constr(tag: tag))
                         break reduce
                     }
                     try consume(")", in: &tokens)
-                    term = .constr(tag: tag, fields: fields)
+                    term = .constr(tag: tag, fields: children.removeLast())
                 case .caseArgument:
                     if tokens.first != ")" {
-                        frames.append(.caseBranches(argument: term, branches: []))
+                        frames.append(.caseBranches(argument: term))
+                        children.append([])
                         break reduce
                     }
                     try consume(")", in: &tokens)
                     term = .case(argument: term, branches: [])
-                case .caseBranches(let argument, var branches):
-                    branches.append(term)
+                case .caseBranches(let argument):
+                    children[children.count - 1].append(term)
                     if tokens.first != ")" {
-                        frames.append(.caseBranches(argument: argument, branches: branches))
+                        frames.append(.caseBranches(argument: argument))
                         break reduce
                     }
                     try consume(")", in: &tokens)
-                    term = .case(argument: argument, branches: branches)
+                    term = .case(argument: argument, branches: children.removeLast())
                 case .applyFunction:
                     frames.append(.applyArgument(function: term))
                     break reduce
@@ -285,21 +264,25 @@ public struct UPLCParser: Sendable {
 
     // MARK: — Type parser
 
-    private func parseType(_ tokens: inout Tokens) throws -> UPLCType {
+    private func parseType(_ tokens: inout Tokens, depth: Int = 0) throws -> UPLCType {
+        guard depth <= UPLCType.maximumDepth else {
+            throw UPLCParseError.invalidConstant(
+                "type nests more than \(UPLCType.maximumDepth) lists, arrays and pairs deep")
+        }
         guard let tok = tokens.first else { throw UPLCParseError.unexpectedEnd }
 
         if tok == "(" {
-            // Compound type: (list T) or (pair T1 T2)
+            // Compound type: (list T), (array T) or (pair T1 T2)
             tokens.removeFirst()
             let keyword = try next(&tokens)
             switch keyword {
-            case "list":
-                let elemType = try parseType(&tokens)
+            case "list", "array":
+                let elemType = try parseType(&tokens, depth: depth + 1)
                 try consume(")", in: &tokens)
-                return .list(elemType)
+                return keyword == "list" ? .list(elemType) : .array(elemType)
             case "pair":
-                let t1 = try parseType(&tokens)
-                let t2 = try parseType(&tokens)
+                let t1 = try parseType(&tokens, depth: depth + 1)
+                let t2 = try parseType(&tokens, depth: depth + 1)
                 try consume(")", in: &tokens)
                 return .pair(t1, t2)
             default:
@@ -318,6 +301,7 @@ public struct UPLCParser: Sendable {
         case "bls12_381_G1_element":  return .bls12_381G1Element
         case "bls12_381_G2_element":  return .bls12_381G2Element
         case "bls12_381_mlresult":    return .bls12_381MlResult
+        case "value":                 return .value
         default:
             throw UPLCParseError.invalidConstant(tok)
         }
@@ -338,13 +322,11 @@ public struct UPLCParser: Sendable {
             return .byteString(Data(try hexToBytes(cleaned)))
 
         case .string:
-            var s = try next(&tokens)
-            // Strings must be quoted — reject bare tokens
-            guard s.hasPrefix("\"") && s.hasSuffix("\"") && s.count >= 2 else {
-                throw UPLCParseError.invalidConstant("string: expected quoted string, got \(s)")
+            let literal = try next(&tokens)
+            guard let text = text(ofStringLiteral: literal) else {
+                throw UPLCParseError.invalidConstant("string: expected a quoted string, got \(literal)")
             }
-            s = String(s.dropFirst().dropLast())
-            return .string(s)
+            return .string(text)
 
         case .bool:
             let b = try next(&tokens)
@@ -361,7 +343,7 @@ public struct UPLCParser: Sendable {
             }
             return .unit
 
-        case .list(let elemType):
+        case .list(let elemType), .array(let elemType):
             // [v1, v2, ...] — commas are stripped by tokenizer since they're not delimiters;
             // the tokenizer keeps commas attached to tokens, so we filter them.
             try consume("[", in: &tokens)
@@ -377,7 +359,18 @@ public struct UPLCParser: Sendable {
                 items.append(try parseConstantValue(type: elemType, tokens: &tokens))
             }
             try consume("]", in: &tokens)
+            if case .array = type { return .array(elemType, items) }
             return .list(elemType, items)
+
+        case .value:
+            // Plutus takes a value only in its normal form, so nothing is sorted
+            // or added up here.
+            let list = try parseConstantValue(type: UPLCValue.listType, tokens: &tokens)
+            do {
+                return .value(try UPLCValue(list: list))
+            } catch {
+                throw UPLCParseError.invalidConstant("value: \(error)")
+            }
 
         case .pair(let t1, let t2):
             // (v1, v2)
@@ -397,23 +390,28 @@ public struct UPLCParser: Sendable {
             return .data(try parsePlutusDataLiteral(&tokens))
 
         case .bls12_381G1Element:
-            let hex = try next(&tokens)
-            let cleaned = hex.hasPrefix("0x") ? String(hex.dropFirst(2)) :
-                          hex.hasPrefix("#") ? String(hex.dropFirst()) : hex
-            return .bls12_381G1Element(Data(try hexToBytes(cleaned)))
+            let literal = try next(&tokens)
+            guard let element = try? BLSG1Element(compressed: pointBytes(literal)) else {
+                throw UPLCParseError.invalidConstant("\(literal) is not a point of BLS12-381 G1")
+            }
+            return .bls12_381G1Element(element)
 
         case .bls12_381G2Element:
-            let hex = try next(&tokens)
-            let cleaned = hex.hasPrefix("0x") ? String(hex.dropFirst(2)) :
-                          hex.hasPrefix("#") ? String(hex.dropFirst()) : hex
-            return .bls12_381G2Element(Data(try hexToBytes(cleaned)))
+            let literal = try next(&tokens)
+            guard let element = try? BLSG2Element(compressed: pointBytes(literal)) else {
+                throw UPLCParseError.invalidConstant("\(literal) is not a point of BLS12-381 G2")
+            }
+            return .bls12_381G2Element(element)
 
         case .bls12_381MlResult:
-            let hex = try next(&tokens)
-            let cleaned = hex.hasPrefix("0x") ? String(hex.dropFirst(2)) :
-                          hex.hasPrefix("#") ? String(hex.dropFirst()) : hex
-            return .bls12_381MlResult(Data(try hexToBytes(cleaned)))
+            throw UPLCParseError.invalidConstant("a bls12_381_mlresult cannot be written as a constant")
         }
+    }
+
+    /// The bytes of a point, written in hex after `0x`.
+    private func pointBytes(_ literal: String) throws -> Data {
+        guard literal.hasPrefix("0x") else { throw UPLCParseError.invalidConstant(literal) }
+        return Data(try hexToBytes(String(literal.dropFirst(2))))
     }
 
     // MARK: — PlutusData literal parser
@@ -425,6 +423,9 @@ public struct UPLCParser: Sendable {
     /// recursive descent would.
     private mutating func parsePlutusDataLiteral(_ tokens: inout Tokens) throws -> PlutusData {
         var frames: [DataFrame] = []
+        // What is being collected, innermost last. A map's keys and values
+        // alternate.
+        var children: [[PlutusData]] = []
         while true {
             var data: PlutusData
             parse: do {
@@ -457,29 +458,22 @@ public struct UPLCParser: Sendable {
                 case "Constr":
                     tokens.removeFirst()
                     let tagStr = try next(&tokens)
-                    guard let rawTag = UInt64(tagStr) else { throw UPLCParseError.invalidInteger(tagStr) }
-                    // Convert from Plutus display tag to CBOR tag
-                    let cborTag: UInt64
-                    if rawTag <= 6 {
-                        cborTag = 121 + rawTag
-                    } else if rawTag >= 7 && rawTag <= 127 {
-                        cborTag = 1280 + (rawTag - 7)
-                    } else {
-                        cborTag = rawTag
-                    }
+                    guard let tag = UInt64(tagStr) else { throw UPLCParseError.invalidInteger(tagStr) }
                     // Parse fields: [field1, field2, ...]
                     try consume("[", in: &tokens)
                     if try beginItem(&tokens) {
-                        frames.append(.constr(tag: cborTag, fields: []))
+                        frames.append(.constr(tag: tag))
+                        children.append([])
                         continue
                     }
-                    data = .constructor(Constr(tag: cborTag, fields: []))
+                    data = .constructor(Constr(tag: tag, fields: []))
 
                 case "List":
                     tokens.removeFirst()
                     try consume("[", in: &tokens)
                     if try beginItem(&tokens) {
-                        frames.append(.list(items: []))
+                        frames.append(.list)
+                        children.append([])
                         continue
                     }
                     data = .array([])
@@ -488,7 +482,8 @@ public struct UPLCParser: Sendable {
                     tokens.removeFirst()
                     try consume("[", in: &tokens)
                     if try beginMapEntry(&tokens) {
-                        frames.append(.mapKey(entries: [:]))
+                        frames.append(.mapKey)
+                        children.append([])
                         continue
                     }
                     data = .map([:])
@@ -504,32 +499,37 @@ public struct UPLCParser: Sendable {
                 switch frame {
                 case .parenthesized:
                     try consume(")", in: &tokens)
-                case .constr(let tag, var fields):
-                    fields.append(data)
+                case .constr(let tag):
+                    children[children.count - 1].append(data)
                     if try beginItem(&tokens) {
-                        frames.append(.constr(tag: tag, fields: fields))
+                        frames.append(.constr(tag: tag))
                         break reduce
                     }
-                    data = .constructor(Constr(tag: tag, fields: fields))
-                case .list(var items):
-                    items.append(data)
+                    data = .constructor(Constr(tag: tag, fields: children.removeLast()))
+                case .list:
+                    children[children.count - 1].append(data)
                     if try beginItem(&tokens) {
-                        frames.append(.list(items: items))
+                        frames.append(.list)
                         break reduce
                     }
-                    data = .array(items)
-                case .mapKey(let entries):
+                    data = .array(NestedList(children.removeLast()))
+                case .mapKey:
                     if tokens.first == "," { tokens.removeFirst() }
-                    frames.append(.mapValue(entries: entries, key: data))
+                    children[children.count - 1].append(data)
+                    frames.append(.mapValue)
                     break reduce
-                case .mapValue(var entries, let key):
+                case .mapValue:
                     try consume(")", in: &tokens)
-                    // Every pair, in order: a Plutus map may repeat a key.
-                    entries.append(key: key, value: data)
+                    children[children.count - 1].append(data)
                     if try beginMapEntry(&tokens) {
-                        frames.append(.mapKey(entries: entries))
+                        frames.append(.mapKey)
                         break reduce
                     }
+                    // Every pair, in order: a Plutus map may repeat a key.
+                    let items = children.removeLast()
+                    var entries = MapPairs<PlutusData, PlutusData>()
+                    entries.elements = stride(from: 0, to: items.count, by: 2)
+                        .map { (items[$0], items[$0 + 1]) }
                     data = .map(entries)
                 }
             }
@@ -630,9 +630,11 @@ private enum ParseFrame {
     case lambda(parameterName: Name)
     case delay
     case force
-    case constr(tag: UInt64, fields: [Term<Name>])
+    /// Its fields so far are the last entry of the parser's `children`.
+    case constr(tag: UInt64)
     case caseArgument
-    case caseBranches(argument: Term<Name>, branches: [Term<Name>])
+    /// Its branches so far are the last entry of the parser's `children`.
+    case caseBranches(argument: Term<Name>)
     /// `(f x)`
     case applyFunction
     case applyArgument(function: Term<Name>)
@@ -641,86 +643,13 @@ private enum ParseFrame {
 /// A PlutusData literal whose remaining children are still being parsed.
 private enum DataFrame {
     case parenthesized
-    case constr(tag: UInt64, fields: [PlutusData])
-    case list(items: [PlutusData])
-    case mapKey(entries: MapPairs<PlutusData, PlutusData>)
-    case mapValue(entries: MapPairs<PlutusData, PlutusData>, key: PlutusData)
+    case constr(tag: UInt64)
+    case list
+    case mapKey
+    case mapValue
 }
 
 // MARK: — Builtin name → DefaultFunction
 
-private func builtinByName(_ name: String) -> DefaultFunction? {
-    switch name {
-    case "addInteger":                    return .addInteger
-    case "subtractInteger":               return .subtractInteger
-    case "multiplyInteger":               return .multiplyInteger
-    case "divideInteger":                 return .divideInteger
-    case "quotientInteger":               return .quotientInteger
-    case "remainderInteger":              return .remainderInteger
-    case "modInteger":                    return .modInteger
-    case "equalsInteger":                 return .equalsInteger
-    case "lessThanInteger":               return .lessThanInteger
-    case "lessThanEqualsInteger":         return .lessThanEqualsInteger
-    case "appendByteString":              return .appendByteString
-    case "consByteString":                return .consByteString
-    case "sliceByteString":               return .sliceByteString
-    case "lengthOfByteString":            return .lengthOfByteString
-    case "indexByteString":               return .indexByteString
-    case "equalsByteString":              return .equalsByteString
-    case "lessThanByteString":            return .lessThanByteString
-    case "lessThanEqualsByteString":      return .lessThanEqualsByteString
-    case "sha2_256":                      return .sha2_256
-    case "sha3_256":                      return .sha3_256
-    case "blake2b_256":                   return .blake2b_256
-    case "blake2b_224":                   return .blake2b_224
-    case "keccak_256":                    return .keccak_256
-    case "verifyEd25519Signature":        return .verifyEd25519Signature
-    case "verifyEcdsaSecp256k1Signature": return .verifyEcdsaSecp256k1Signature
-    case "verifySchnorrSecp256k1Signature": return .verifySchnorrSecp256k1Signature
-    case "appendString":                  return .appendString
-    case "equalsString":                  return .equalsString
-    case "encodeUtf8":                    return .encodeUtf8
-    case "decodeUtf8":                    return .decodeUtf8
-    case "ifThenElse":                    return .ifThenElse
-    case "chooseUnit":                    return .chooseUnit
-    case "trace":                         return .trace
-    case "fstPair":                       return .fstPair
-    case "sndPair":                       return .sndPair
-    case "chooseList":                    return .chooseList
-    case "mkCons":                        return .mkCons
-    case "headList":                      return .headList
-    case "tailList":                      return .tailList
-    case "nullList":                      return .nullList
-    case "chooseData":                    return .chooseData
-    case "constrData":                    return .constrData
-    case "mapData":                       return .mapData
-    case "listData":                      return .listData
-    case "iData":                         return .iData
-    case "bData":                         return .bData
-    case "unConstrData":                  return .unConstrData
-    case "unMapData":                     return .unMapData
-    case "unListData":                    return .unListData
-    case "unIData":                       return .unIData
-    case "unBData":                       return .unBData
-    case "equalsData":                    return .equalsData
-    case "serialiseData":                 return .serialiseData
-    case "mkPairData":                    return .mkPairData
-    case "mkNilData":                     return .mkNilData
-    case "mkNilPairData":                 return .mkNilPairData
-    case "integerToByteString":           return .integerToByteString
-    case "byteStringToInteger":           return .byteStringToInteger
-    case "andByteString":                 return .andByteString
-    case "orByteString":                  return .orByteString
-    case "xorByteString":                 return .xorByteString
-    case "complementByteString":          return .complementByteString
-    case "readBit":                       return .readBit
-    case "writeBits":                     return .writeBits
-    case "replicateByte":                 return .replicateByte
-    case "shiftByteString":               return .shiftByteString
-    case "rotateByteString":              return .rotateByteString
-    case "countSetBits":                  return .countSetBits
-    case "findFirstSetBit":               return .findFirstSetBit
-    case "ripemd_160":                    return .ripemd_160
-    default: return nil
-    }
-}
+private let builtinsByName = Dictionary(
+    uniqueKeysWithValues: DefaultFunction.allCases.map { (builtinName($0), $0) })

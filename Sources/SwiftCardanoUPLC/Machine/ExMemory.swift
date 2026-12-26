@@ -26,12 +26,45 @@ enum ExMemory {
     }
 
     /// `Data` costs four per node, plus the size of each leaf.
-    static func size(data: PlutusData) -> Int64 {
-        var total: Int64 = 0
-        var stack: [PlutusData] = [data]
-        while let node = stack.popLast() {
-            total &+= 4
-            switch node {
+    /// - Parameter countingNodes: counts one per node and nothing for the leaves
+    ///   instead.
+    static func size(
+        data: PlutusData, limit: Int64 = .max, countingNodes: Bool = false
+    ) -> Int64 {
+        var meter = DataMeter(data, countingNodes: countingNodes)
+        while meter.atLeast <= limit, meter.advance() {}
+        return meter.atLeast
+    }
+
+    /// Measures a `Data` value a node at a time, so that measuring can stop
+    /// once the answer is known. A script builds data that shares its parts for
+    /// next to nothing, and the size counts every use of a part: 60 levels of
+    /// `listData [x, x]` measure over 2^60.
+    struct DataMeter {
+        private var stack: [PlutusData]
+        /// The size of the nodes measured so far.
+        private var total: Int64 = 0
+        private let countingNodes: Bool
+
+        /// What a node costs whatever is in it.
+        private var node: Int64 { countingNodes ? 1 : 4 }
+
+        /// What the whole must measure at the least: the nodes measured, and
+        /// that of an empty node for each one still waiting. Exact once `isDone`.
+        var atLeast: Int64 { total +| node *| Int64(stack.count) }
+
+        init(_ data: PlutusData, countingNodes: Bool = false) {
+            stack = [data]
+            self.countingNodes = countingNodes
+        }
+
+        var isDone: Bool { stack.isEmpty }
+
+        /// Measures the next node. Returns false when there are none left.
+        mutating func advance() -> Bool {
+            guard let data = stack.popLast() else { return false }
+            total = total +| node
+            switch data {
             case .constructor(let constr):
                 stack.append(contentsOf: constr.fields)
             case .map(let entries), .indefiniteMap(let entries):
@@ -44,12 +77,28 @@ enum ExMemory {
             case .indefiniteArray(let items):
                 stack.append(contentsOf: items.getAll())
             case .bigInt(let n):
-                total &+= size(integer: bigInt(n))
+                if !countingNodes { total = total +| size(integer: bigInt(n)) }
             case .bytes(let b):
-                total &+= size(byteString: b.data.count)
+                if !countingNodes { total = total +| size(byteString: b.data.count) }
             }
+            return true
         }
-        return total
+    }
+
+    /// The sizes of two `Data` values, right as far as the smaller one goes:
+    /// both are walked together until one ends or passes `limit`.
+    static func sizesUpToSmaller(
+        _ x: PlutusData, _ y: PlutusData, limit: Int64
+    ) -> (Int64, Int64) {
+        var x = DataMeter(x), y = DataMeter(y)
+        while !x.isDone, !y.isDone, min(x.atLeast, y.atLeast) <= limit {
+            _ = x.advance()
+            _ = y.advance()
+        }
+        // One has ended: the other matters only until it is the larger.
+        while x.isDone, y.atLeast < x.atLeast, y.advance() {}
+        while y.isDone, x.atLeast < y.atLeast, x.advance() {}
+        return (x.atLeast, y.atLeast)
     }
 
     /// `PlutusData`'s integers are split across three representations.
@@ -66,7 +115,9 @@ enum ExMemory {
         switch constant {
         case .integer(let n):        return size(integer: n)
         case .byteString(let b):     return size(byteString: b.count)
-        case .string(let s):         return Int64(s.count)
+        // Characters as Plutus counts them. `count` would count what a reader
+        // sees as one character, so any number of combining marks as one.
+        case .string(let s):         return Int64(s.unicodeScalars.count)
         case .unit:                  return 1
         case .bool:                  return 1
         case .list(_, let items):    return Int64(items.count)
@@ -79,6 +130,8 @@ enum ExMemory {
         case .bls12_381G1Element:    return 18
         case .bls12_381G2Element:    return 36
         case .bls12_381MlResult:     return 72
+        case .array(_, let items):   return Int64(items.count)
+        case .value(let value):      return Int64(value.count)
         }
     }
 
@@ -102,8 +155,17 @@ enum ExMemory {
         /// `replicateByte`).
         case numBytesAsNumWords
         /// An integer counted by its absolute value, used where the cost
-        /// depends on the value itself (`shiftByteString`, `rotateByteString`).
+        /// depends on the value itself (`shiftByteString`, `rotateByteString`,
+        /// `dropList`).
         case integerLiterally
+        /// Text counted by the length of its UTF-8 form over four, rounded
+        /// down, where the standard measure counts its characters.
+        case textByByteLength
+        /// A `value` counted by the depth of its maps, where the standard
+        /// measure counts its quantities. Used where only one is looked up.
+        case valueByDepth
+        /// `Data` counted by its nodes alone, one each.
+        case dataByNodes
     }
 
     static func size(value: Value, measure: Measure) -> Int64 {
@@ -118,6 +180,12 @@ enum ExMemory {
             return clamp(floorDiv(BigInt(n.magnitude) - 1, 8) + 1)
         case (.integerLiterally, .integer(let n)):
             return clamp(BigInt(n.magnitude))
+        case (.textByByteLength, .string(let s)):
+            return Int64(s.utf8.count / 4)
+        case (.valueByDepth, .value(let value)):
+            return Int64(value.depth)
+        case (.dataByNodes, .data(let data)):
+            return size(data: data, countingNodes: true)
         default:
             return size(constant: constant)
         }
@@ -140,7 +208,10 @@ enum ExMemory {
     }
 
     /// The per-argument size measures for builtins that do not use the default.
-    static func measures(for function: DefaultFunction) -> [Measure]? {
+    ///
+    /// The builtins on text measure it by its bytes from protocol version 11,
+    /// and by its characters before that or when the version is not known.
+    static func measures(for function: DefaultFunction, protocolMajorVersion: Int?) -> [Measure]? {
         switch function {
         case .integerToByteString:
             // (useBigEndian, requestedWidth, value)
@@ -149,23 +220,71 @@ enum ExMemory {
             return [.numBytesAsNumWords, .standard]
         case .shiftByteString, .rotateByteString:
             return [.standard, .integerLiterally]
-        // `appendString`, `equalsString` and `encodeUtf8` measure their text
-        // by character count. A later Plutus release re-measures them by
-        // UTF-8 byte length over four (`TextCostedByByteLength`); the
-        // conformance budgets bundled here predate that, and switching makes
-        // all four of their cases disagree.
+        case .dropList:
+            return [.integerLiterally, .standard]
+        case .insertCoin:
+            return [.standard, .standard, .standard, .valueByDepth]
+        case .lookupCoin:
+            return [.standard, .standard, .valueByDepth]
+        case .unValueData:
+            return [.dataByNodes]
+        case .appendString, .equalsString, .encodeUtf8:
+            guard let protocolMajorVersion, protocolMajorVersion >= 11 else { return nil }
+            return [.textByByteLength, .textByByteLength]
         default:
             return nil
         }
     }
 
     /// The sizes of a builtin's arguments, applying any non-default measures.
-    static func sizes(for function: DefaultFunction, arguments: [Value]) -> [Int64] {
-        guard let measures = measures(for: function) else {
-            return arguments.map { size(value: $0) }
+    ///
+    /// Arguments the costing functions do not read are left at zero: sizing one
+    /// is work the script does not pay for. `Data` is measured only until the
+    /// cost is sure to exceed `remaining`.
+    static func sizes(
+        for function: DefaultFunction, arguments: [Value],
+        costing: BuiltinCostingFunction, remaining: ExBudget, protocolMajorVersion: Int? = nil
+    ) -> [Int64] {
+        let read = costing.cpu.argumentsRead | costing.memory.argumentsRead
+        var sizes = [Int64](repeating: 0, count: arguments.count)
+        guard read != 0 else { return sizes }
+
+        /// The least size that costs more than `remaining` when `place` puts
+        /// it among the sizes, or the largest there is.
+        func limit(_ place: (Int64) -> [Int64]) -> Int64 {
+            func exceeds(_ size: Int64) -> Bool {
+                let cost = costing.budget(sizes: place(size))
+                return cost.cpu > remaining.cpu || cost.mem > remaining.mem
+            }
+            guard exceeds(.max) else { return .max }
+            var low: Int64 = 0, high = Int64.max
+            while low < high {
+                let middle = low + (high - low) / 2
+                if exceeds(middle) { high = middle } else { low = middle + 1 }
+            }
+            return low
         }
-        return arguments.enumerated().map { index, argument in
-            size(value: argument, measure: index < measures.count ? measures[index] : .standard)
+
+        if arguments.count == 2, costing.cpu.readsOnlyMinimum, costing.memory.readsOnlyMinimum,
+            case .con(.data(let x)) = arguments[0], case .con(.data(let y)) = arguments[1] {
+            let (first, second) = sizesUpToSmaller(x, y, limit: limit { [$0, $0] })
+            return [first, second]
         }
+
+        let measures = measures(for: function, protocolMajorVersion: protocolMajorVersion)
+        for (index, argument) in arguments.enumerated() where index < 8 && read & (1 << index) != 0 {
+            let measure = measures.flatMap { index < $0.count ? $0[index] : nil } ?? .standard
+            if case .con(.data(let data)) = argument {
+                let limit = limit { size in
+                    var sizes = [Int64](repeating: 0, count: arguments.count)
+                    sizes[index] = size
+                    return sizes
+                }
+                sizes[index] = size(data: data, limit: limit, countingNodes: measure == .dataByNodes)
+            } else {
+                sizes[index] = size(value: argument, measure: measure)
+            }
+        }
+        return sizes
     }
 }

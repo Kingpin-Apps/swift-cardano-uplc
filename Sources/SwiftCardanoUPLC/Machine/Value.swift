@@ -11,22 +11,66 @@ public indirect enum Value: Sendable {
     /// A lambda closure.
     case lambda(parameterName: NamedDeBruijn, body: Term<NamedDeBruijn>, env: Environment)
     /// A partially-applied builtin accumulating arguments.
-    case partiallyApplied(DefaultFunction, [Value], forces: Int)
+    case partiallyApplied(DefaultFunction, NestedArray<Value>, forces: Int)
     /// A fully-constructed data constructor value.
-    case constr(tag: UInt64, fields: [Value])
+    case constr(tag: UInt64, fields: NestedArray<Value>)
+}
+
+// MARK: — Building from plain arrays
+
+extension Value {
+    public static func partiallyApplied(
+        _ function: DefaultFunction, _ arguments: [Value], forces: Int
+    ) -> Value {
+        .partiallyApplied(function, NestedArray(arguments), forces: forces)
+    }
+
+    public static func constr(tag: UInt64, fields: [Value]) -> Value {
+        .constr(tag: tag, fields: NestedArray(fields))
+    }
+}
+
+extension Value: NestedNode {
+    public static let leaf = Value.con(.unit)
+
+    public func hasChildren() -> Bool {
+        switch self {
+        case .con: return false
+        case .delay(_, let environment), .lambda(_, _, let environment): return !environment.isEmpty
+        case .partiallyApplied, .constr: return true
+        }
+    }
+
+    public func appendChildren(to pending: inout [AnyObject]) {
+        switch self {
+        case .con:
+            break
+        case .delay(_, let environment), .lambda(_, _, let environment):
+            if let object = environment.object { pending.append(object) }
+        case .partiallyApplied(_, let values, _), .constr(_, let values):
+            pending.append(values.object)
+        }
+    }
 }
 
 extension Value {
     /// Compute the memory cost of a value (in ExMem units).
     /// Matches the Rust `to_ex_mem` implementation.
     public func exMem() -> Int64 {
-        switch self {
-        case .con(let c): return c.exMem()
-        case .delay:      return 1
-        case .lambda:     return 1
-        case .partiallyApplied: return 1
-        case .constr(_, let fields): return fields.reduce(0) { $0 + $1.exMem() } + 1
+        var total: Int64 = 0
+        var pending = [self]
+        while let value = pending.popLast() {
+            switch value {
+            case .con(let c):
+                total = total +| c.exMem()
+            case .delay, .lambda, .partiallyApplied:
+                total = total +| 1
+            case .constr(_, let fields):
+                total = total +| 1
+                pending.append(contentsOf: fields)
+            }
         }
+        return total
     }
 }
 
@@ -46,14 +90,17 @@ extension UPLCConstant {
         case .unit:       return 1
         case .bool:       return 1
         case .list(_, let items):
-            return items.reduce(0) { $0 + $1.exMem() }
+            return items.reduce(Int64(0)) { $0 +| $1.exMem() }
         case .pair(_, _, let a, let b):
-            return a.exMem() + b.exMem()
+            return a.exMem() +| b.exMem()
         case .data(let pd):
             return pd.exMem()
         case .bls12_381G1Element:  return 48 / 8
         case .bls12_381G2Element:  return 96 / 8
         case .bls12_381MlResult:   return 576 / 8
+        case .array(_, let items):
+            return items.reduce(Int64(0)) { $0 +| $1.exMem() }
+        case .value(let value):    return Int64(value.count)
         }
     }
 }
@@ -61,21 +108,32 @@ extension UPLCConstant {
 extension PlutusData {
     /// Memory cost for PlutusData — 4 per node, size of leaves.
     func exMem() -> Int64 {
-        switch self {
-        case .constructor(let c):
-            return 4 + c.fields.reduce(0) { $0 + $1.exMem() }
-        case .map(let m), .indefiniteMap(let m):
-            return 4 + m.reduce(0) { $0 + $1.key.exMem() + $1.value.exMem() }
-        case .array(let a):
-            return 4 + a.reduce(0) { $0 + $1.exMem() }
-        case .indefiniteArray(let a):
-            return 4 + a.reduce(0) { $0 + $1.exMem() }
-        case .bigInt(let n):
-            return n.exMem()
-        case .bytes(let b):
-            if b.count == 0 { return 1 }
-            return Int64((b.count - 1) / 8 + 1)
+        var total: Int64 = 0
+        var pending = [self]
+        while let node = pending.popLast() {
+            switch node {
+            case .constructor(let c):
+                total = total +| 4
+                pending.append(contentsOf: c.fields)
+            case .map(let m), .indefiniteMap(let m):
+                total = total +| 4
+                for (key, value) in m {
+                    pending.append(key)
+                    pending.append(value)
+                }
+            case .array(let a):
+                total = total +| 4
+                pending.append(contentsOf: a)
+            case .indefiniteArray(let a):
+                total = total +| 4
+                pending.append(contentsOf: a.getAll())
+            case .bigInt(let n):
+                total = total +| n.exMem()
+            case .bytes(let b):
+                total = total +| (b.count == 0 ? 1 : Int64((b.count - 1) / 8 + 1))
+            }
         }
+        return total
     }
 }
 

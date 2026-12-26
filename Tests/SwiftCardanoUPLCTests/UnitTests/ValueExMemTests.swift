@@ -167,13 +167,17 @@ struct UPLCConstantExMemTests {
     // MARK: — BLS elements (fixed sizes)
 
     @Test("BLS G1 element costs 6 (48 bytes / 8)")
-    func bls_g1() {
-        #expect(UPLCConstant.bls12_381G1Element(Data(repeating: 0, count: 48)).exMem() == 6)
+    func bls_g1() throws {
+        // The point at infinity.
+        let point = try BLSG1Element(compressed: Data([0xC0]) + Data(count: 47))
+        #expect(UPLCConstant.bls12_381G1Element(point).exMem() == 6)
     }
 
     @Test("BLS G2 element costs 12 (96 bytes / 8)")
-    func bls_g2() {
-        #expect(UPLCConstant.bls12_381G2Element(Data(repeating: 0, count: 96)).exMem() == 12)
+    func bls_g2() throws {
+        // The point at infinity.
+        let point = try BLSG2Element(compressed: Data([0xC0]) + Data(count: 95))
+        #expect(UPLCConstant.bls12_381G2Element(point).exMem() == 12)
     }
 
     @Test("BLS MlResult costs 72 (576 bytes / 8)")

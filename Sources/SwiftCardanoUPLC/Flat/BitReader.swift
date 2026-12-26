@@ -1,7 +1,7 @@
 import Foundation
 
 /// Errors thrown during flat decoding.
-public enum FlatDecodingError: Error, Sendable {
+public enum FlatDecodingError: Error, Sendable, Equatable {
     case unexpectedEnd
     case invalidTag(UInt64)
     case invalidConstantType(UInt64)
@@ -10,6 +10,16 @@ public enum FlatDecodingError: Error, Sendable {
     case invalidUTF8
     case trailingBytes
     case missingEndMarker
+    /// A constant's type nests more than `limit` lists, arrays and pairs deep.
+    case constantTypeTooDeep(limit: Int)
+    /// The constants of a program hold more than `limit` values. Units take up
+    /// no bits, so a small program can write billions of them.
+    case constantsTooLarge(limit: Int)
+    /// The filler before a byte string does not end on a byte boundary.
+    case misalignedFiller
+    /// A constant of a type that has no flat encoding, such as a BLS12-381
+    /// point. Scripts make those from byte strings instead.
+    case unsupportedConstant(String)
 }
 
 /// Reads individual bits from a flat-encoded byte buffer.
@@ -27,6 +37,9 @@ public struct BitReader: Sendable {
 
     /// Total number of bits consumed so far.
     public var bitsRead: Int { byteIndex * 8 + bitIndex }
+
+    /// How many bits there are in all.
+    var bitCount: Int { data.count * 8 }
 
     /// True when all data bits have been consumed (ignoring the end-marker byte).
     public var isAtEnd: Bool { byteIndex >= data.count }
@@ -48,15 +61,31 @@ public struct BitReader: Sendable {
     /// Read `count` bits and return them as a UInt64 (MSB first).
     public mutating func readBits(count: Int) throws -> UInt64 {
         assert(count >= 0 && count <= 64)
+        guard count <= bitCount - bitsRead else { throw FlatDecodingError.unexpectedEnd }
         var result: UInt64 = 0
-        for _ in 0..<count {
-            result = (result << 1) | (try readBit() ? 1 : 0)
+        var left = count
+        while left > 0 {
+            // As many bits as the current byte still has, or as are left to read.
+            let taken = min(left, 8 - bitIndex)
+            let bits = (data[byteIndex] << UInt8(bitIndex)) >> UInt8(8 - taken)
+            result = (result << UInt64(taken)) | UInt64(bits)
+            left -= taken
+            bitIndex += taken
+            if bitIndex == 8 {
+                bitIndex = 0
+                byteIndex += 1
+            }
         }
         return result
     }
 
     /// Read `count` raw bytes (each 8 bits).
     public mutating func readBytes(count: Int) throws -> [UInt8] {
+        if bitIndex == 0 {
+            guard count <= data.count - byteIndex else { throw FlatDecodingError.unexpectedEnd }
+            defer { byteIndex += count }
+            return Array(data[byteIndex..<(byteIndex + count)])
+        }
         var result = [UInt8](repeating: 0, count: count)
         for i in 0..<count {
             result[i] = UInt8(try readBits(count: 8))
@@ -77,25 +106,20 @@ public struct BitReader: Sendable {
     public mutating func consumeFiller() throws {
         while true {
             let bit = try readBit()
-            if bit { return }  // found the `1` filler terminator; now byte-aligned
+            if bit { break }
         }
+        // The bytes that follow start on a byte boundary, or the filler was wrong.
+        guard bitIndex == 0 else { throw FlatDecodingError.misalignedFiller }
     }
 
-    /// Consume any trailing padding zeros and the flat end-marker `1` bit.
-    /// Throws if the end marker is missing or unexpected bytes remain.
+    /// Consumes the filler that ends a program, zeros up to a first `1` bit,
+    /// and requires it to end the input as well.
+    /// - Throws: ``FlatDecodingError/missingEndMarker`` without the `1` bit, or
+    ///   ``FlatDecodingError/trailingBytes`` if anything follows it.
     public mutating func consumeEndPadding() throws {
-        // Skip zero padding bits until byte boundary
-        while bitIndex != 0 {
-            let bit = try readBit()
-            if bit {
-                // The first `1` we see while padding IS the end marker
-                return
-            }
-        }
-        // If we hit an exact byte boundary, the next byte should be the 0x01 end-marker
-        guard byteIndex < data.count, data[byteIndex] == 0x01 else {
-            throw FlatDecodingError.missingEndMarker
-        }
-        byteIndex += 1
+        repeat {
+            guard !isAtEnd else { throw FlatDecodingError.missingEndMarker }
+        } while try !readBit()
+        guard bitIndex == 0, isAtEnd else { throw FlatDecodingError.trailingBytes }
     }
 }

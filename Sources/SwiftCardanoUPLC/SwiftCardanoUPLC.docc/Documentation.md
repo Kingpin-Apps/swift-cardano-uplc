@@ -59,6 +59,7 @@ let result  = try machine.run(ndb)
 - ``Program``
 - ``Term``
 - ``UPLCConstant``
+- ``UPLCValue``
 - ``UPLCType``
 - ``DefaultFunction``
 

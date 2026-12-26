@@ -34,16 +34,16 @@ private func termsEqual(_ lhs: Term<NamedDeBruijn>, _ rhs: Term<NamedDeBruijn>) 
     case (.var(let a), .var(let b)):
         return a.index == b.index
     case (.delay(let a), .delay(let b)):
-        return termsEqual(a, b)
+        return termsEqual(a.value, b.value)
     case (.lambda(let n1, let b1), .lambda(let n2, let b2)):
         // Binder indices are both 0 by convention; compare bodies
-        return n1.index == n2.index && termsEqual(b1, b2)
+        return n1.index == n2.index && termsEqual(b1.value, b2.value)
     case (.apply(let f1, let a1), .apply(let f2, let a2)):
-        return termsEqual(f1, f2) && termsEqual(a1, a2)
+        return termsEqual(f1.value, f2.value) && termsEqual(a1.value, a2.value)
     case (.constant(let a), .constant(let b)):
         return a == b
     case (.force(let a), .force(let b)):
-        return termsEqual(a, b)
+        return termsEqual(a.value, b.value)
     case (.error, .error):
         return true
     case (.builtin(let a), .builtin(let b)):
@@ -52,7 +52,7 @@ private func termsEqual(_ lhs: Term<NamedDeBruijn>, _ rhs: Term<NamedDeBruijn>) 
         return t1 == t2 && f1.count == f2.count
             && zip(f1, f2).allSatisfy { termsEqual($0, $1) }
     case (.case(let a1, let b1), .case(let a2, let b2)):
-        return termsEqual(a1, a2) && b1.count == b2.count
+        return termsEqual(a1.value, a2.value) && b1.count == b2.count
             && zip(b1, b2).allSatisfy { termsEqual($0, $1) }
     default:
         return false
@@ -143,15 +143,6 @@ private func findUPLCFiles(in directory: URL) -> [URL] {
 
 // MARK: — Test Suites
 
-/// Paths containing any of these substrings are skipped to avoid crashes
-/// in external dependencies (BLS12-381 operations can trigger precondition
-/// failures in SwiftBLST when fed malformed conformance test inputs).
-private let crashPronePatterns = [
-    "bls12_381",
-    "bls12-381",
-    "cardano-crypto",
-]
-
 /// Run conformance tests for a given version directory (v2 or v3).
 /// Each test is parameterized by the test name derived from the directory structure.
 private func runConformanceTests(version: String, category: String) throws {
@@ -173,13 +164,6 @@ private func runConformanceTests(version: String, category: String) throws {
     let pp = PrettyPrinter()
 
     for file in uplcFiles {
-        // Skip tests known to crash in external dependencies
-        let filePath = file.path
-        if crashPronePatterns.contains(where: { filePath.contains($0) }) {
-            skipped += 1
-            continue
-        }
-
         let expectedFile = file.appendingPathExtension("expected")
         guard FileManager.default.fileExists(atPath: expectedFile.path) else {
             skipped += 1
@@ -258,7 +242,7 @@ struct PlutusConformanceV3TermTests {
 
 @Suite("Plutus Conformance: V3 Builtin Semantics")
 struct PlutusConformanceV3BuiltinSemanticsTests {
-    // Split into subcategories to isolate crash-prone V3-only builtins.
+    // Split into subcategories, so that a failure names its builtin.
     // V3-only builtins: countSetBits, findFirstSetBit, readBit, writeBits,
     // replicateByte, shiftByteString, rotateByteString, complementByteString,
     // andByteString, orByteString, xorByteString
@@ -502,6 +486,43 @@ struct PlutusConformanceV3BuiltinSemanticsTests {
     }
     @Test func v3Semantics_verifySchnorrSecp256k1Signature() throws {
         try runConformanceTests(version: "v3", category: "builtin/semantics/verifySchnorrSecp256k1Signature")
+    }
+
+    @Test(arguments: [
+        "bls12_381-cardano-crypto-tests",
+        "bls12_381_G1_add",
+        "bls12_381_G1_compress",
+        "bls12_381_G1_equal",
+        "bls12_381_G1_hashToGroup",
+        "bls12_381_G1_neg",
+        "bls12_381_G1_scalarMul",
+        "bls12_381_G1_uncompress",
+        "bls12_381_G2_add",
+        "bls12_381_G2_compress",
+        "bls12_381_G2_equal",
+        "bls12_381_G2_hashToGroup",
+        "bls12_381_G2_neg",
+        "bls12_381_G2_scalarMul",
+        "bls12_381_G2_uncompress",
+        "bls12_381_millerLoop",
+    ])
+    func v3Semantics_bls12_381(_ category: String) throws {
+        try runConformanceTests(version: "v3", category: "builtin/semantics/\(category)")
+    }
+}
+
+/// What came with protocol version 11, run without prices.
+@Suite("Plutus Conformance: V3 Version 11")
+struct PlutusConformanceV3Version11Tests {
+    @Test(arguments: [
+        "parser", "semantics/expModInteger", "semantics/dropList", "semantics/lengthOfArray",
+        "semantics/listToArray", "semantics/indexArray", "semantics/bls12_381_G1_multiScalarMul",
+        "semantics/bls12_381_G2_multiScalarMul", "semantics/insertCoin", "semantics/lookupCoin",
+        "semantics/unionValue", "semantics/valueContains", "semantics/valueData",
+        "semantics/unValueData", "semantics/scaleValue",
+    ])
+    func v3Version11(_ category: String) throws {
+        try runConformanceTests(version: "v3", category: "builtin/\(category)")
     }
 }
 

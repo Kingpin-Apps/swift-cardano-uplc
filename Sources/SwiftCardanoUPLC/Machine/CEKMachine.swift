@@ -5,7 +5,7 @@ enum MachineState: Sendable {
     /// Returning a value to the continuation.
     case returning(Context, Value)
     /// Evaluation is complete.
-    case done(Term<NamedDeBruijn>)
+    case done(Value)
 }
 
 /// CEK (Control, Environment, Continuation) evaluator for UPLC.
@@ -21,7 +21,8 @@ public struct CEKMachine: Sendable {
     var lastBuiltin: (DefaultFunction, ExBudget)?
     /// Number of unbudgeted steps to batch before spending budget.
     private let slippage: Int = 200
-    private var unbudgetedSteps: [Int: Int32] = [:]
+    /// The steps of each kind not yet charged, indexed by `StepKind`.
+    private var unbudgetedSteps = [Int64](repeating: 0, count: StepKind.allCases.count)
 
     public init(budget: ExBudget = .restricted, costModel: CostModel) {
         self.budget = budget
@@ -33,26 +34,23 @@ public struct CEKMachine: Sendable {
     /// The budget left, counting machine steps not yet charged in a batch.
     /// Negative in either dimension once the budget has run out.
     public var remainingBudget: ExBudget {
-        var remaining = budget
-        for (kind, count) in unbudgetedSteps {
-            let cost = stepCostFor(kind)
-            remaining.cpu -= cost.cpu * Int64(count)
-            remaining.mem -= cost.mem * Int64(count)
-        }
-        return remaining
+        let pending = unbudgetedCost
+        return ExBudget(cpu: budget.cpu -| pending.cpu, mem: budget.mem -| pending.mem)
     }
 
     /// The budget spent so far — by a finished run, or by a failed one up to
     /// the point it failed.
     public var consumedBudget: ExBudget {
         let remaining = remainingBudget
-        return ExBudget(cpu: initialBudget.cpu - remaining.cpu, mem: initialBudget.mem - remaining.mem)
+        return ExBudget(cpu: initialBudget.cpu -| remaining.cpu, mem: initialBudget.mem -| remaining.mem)
     }
 
     /// Evaluate a NamedDeBruijn program and return the result.
     ///
     /// When it throws, ``logs``, ``remainingBudget`` and ``consumedBudget``
-    /// still describe the run up to the failure.
+    /// still describe the run up to the failure. It throws
+    /// ``MachineError/resultTooLarge(limit:)`` for a script that succeeds with
+    /// a result too large to write out as a term.
     public mutating func run(_ program: NamedDeBruijnProgram) throws -> EvalResult {
         var observer = NoCEKObserver()
         return try run(program, observer: &observer)
@@ -67,6 +65,16 @@ public struct CEKMachine: Sendable {
         _ program: NamedDeBruijnProgram,
         observer: inout Observer
     ) throws -> EvalResult {
+        let (value, term) = try runToValue(program, observer: &observer)
+        return EvalResult(term: try term ?? discharge(value), remainingBudget: budget, logs: logs)
+    }
+
+    /// Runs a program to its value. The value is written out as a term only
+    /// for an observer: that can take far longer than the script did.
+    private mutating func runToValue<Observer: CEKObserver>(
+        _ program: NamedDeBruijnProgram,
+        observer: inout Observer
+    ) throws -> (Value, Term<NamedDeBruijn>?) {
         logs = []
         var step = 0
         var reportedLogs = 0
@@ -87,10 +95,12 @@ public struct CEKMachine: Sendable {
                 case .returning(let ctx, let value):
                     if observing { report(.returning(value), self) }
                     state = try returnStep(ctx, value)
-                case .done(let term):
+                case .done(let value):
                     try spendUnbudgetedSteps()
-                    if observing { report(.finished(term), self) }
-                    return EvalResult(term: term, remainingBudget: budget, logs: logs)
+                    guard observing else { return (value, nil) }
+                    let term = try discharge(value)
+                    report(.finished(term), self)
+                    return (value, term)
                 }
                 if observing {
                     if let (function, cost) = lastBuiltin {
@@ -104,7 +114,8 @@ public struct CEKMachine: Sendable {
                 }
                 step += 1
             }
-        } catch let error as MachineError {
+        } catch {
+            let error = error as? MachineError ?? .typeError("\(error)")
             if observing {
                 // A builtin that failed may have traced first.
                 while reportedLogs < logs.count {
@@ -133,6 +144,27 @@ public struct CEKMachine: Sendable {
         }
     }
 
+    /// Runs a program for its outcome alone: `nil` when it succeeds, otherwise
+    /// why it failed. This is what decides whether a script passes, so the
+    /// size of its result has no say in it.
+    ///
+    /// With `requiringUnit` a script that returns anything but unit fails too,
+    /// as the ledger has it for Plutus V3.
+    mutating func failure(
+        running program: NamedDeBruijnProgram, requiringUnit: Bool = false
+    ) -> MachineError? {
+        var observer = NoCEKObserver()
+        do {
+            let (value, _) = try runToValue(program, observer: &observer)
+            if requiringUnit {
+                guard case .con(.unit) = value else { return .invalidReturnValue }
+            }
+            return nil
+        } catch {
+            return error as? MachineError ?? .typeError("\(error)")
+        }
+    }
+
     // MARK: — Compute step (term → value or new computation)
 
     mutating func computeStep(
@@ -142,49 +174,51 @@ public struct CEKMachine: Sendable {
     ) throws -> MachineState {
         switch term {
         case .var(let name):
-            try stepAndMaybeSpend(\.variable)
+            try stepAndMaybeSpend(.variable)
             let value = try env.lookup(name.index)
             return .returning(ctx, value)
 
         case .delay(let body):
-            try stepAndMaybeSpend(\.delay)
-            return .returning(ctx, .delay(body, env))
+            try stepAndMaybeSpend(.delay)
+            return .returning(ctx, .delay(body.value, env))
 
         case .lambda(let param, let body):
-            try stepAndMaybeSpend(\.lambda)
-            return .returning(ctx, .lambda(parameterName: param, body: body, env: env))
+            try stepAndMaybeSpend(.lambda)
+            return .returning(ctx, .lambda(parameterName: param, body: body.value, env: env))
 
         case .apply(let f, let arg):
-            try stepAndMaybeSpend(\.apply)
+            try stepAndMaybeSpend(.apply)
             // Evaluate the function first, then the argument
-            return .compute(.frameAwaitFunTerm(env, arg, ctx), env, f)
+            return .compute(.frameAwaitFunTerm(env, arg.value, Nested(ctx)), env, f.value)
 
         case .constant(let c):
-            try stepAndMaybeSpend(\.constant)
+            try stepAndMaybeSpend(.constant)
             return .returning(ctx, .con(c))
 
         case .force(let body):
-            try stepAndMaybeSpend(\.force)
-            return .compute(.frameForce(ctx), env, body)
+            try stepAndMaybeSpend(.force)
+            return .compute(.frameForce(Nested(ctx)), env, body.value)
 
         case .error:
             throw MachineError.evaluationFailure
 
         case .builtin(let fn):
-            try stepAndMaybeSpend(\.builtin)
+            try stepAndMaybeSpend(.builtin)
             return .returning(ctx, .partiallyApplied(fn, [], forces: 0))
 
         case .constr(let tag, let fields):
-            try stepAndMaybeSpend(\.constr)
+            try checkConstructorsArePriced()
+            try stepAndMaybeSpend(.constr)
             if fields.isEmpty {
                 return .returning(ctx, .constr(tag: tag, fields: []))
             }
-            let remaining = Array(fields.dropFirst())
-            return .compute(.frameConstr(env, tag, remaining, [], ctx), env, fields[0])
+            let remaining = fields.array.dropFirst()
+            return .compute(.frameConstr(env, tag, remaining, EvaluatedFields(), Nested(ctx)), env, fields[0])
 
         case .case(let arg, let branches):
-            try stepAndMaybeSpend(\.kase)
-            return .compute(.frameCases(env, branches, ctx), env, arg)
+            try checkConstructorsArePriced()
+            try stepAndMaybeSpend(.kase)
+            return .compute(.frameCases(env, branches.array, Nested(ctx)), env, arg.value)
         }
     }
 
@@ -193,7 +227,7 @@ public struct CEKMachine: Sendable {
     mutating func returnStep(_ ctx: Context, _ value: Value) throws -> MachineState {
         switch ctx {
         case .noFrame:
-            return .done(try dischargeTo(value))
+            return .done(value)
 
         case .frameAwaitFunTerm(let env, let argTerm, let outer):
             // `value` is the function result; now evaluate the argument,
@@ -202,45 +236,49 @@ public struct CEKMachine: Sendable {
 
         case .frameAwaitFunValue(let funValue, let outer):
             // `value` is the argument result; `funValue` is the function.
-            return try applyEvaluate(outer, function: funValue, argument: value)
+            return try applyEvaluate(outer.value, function: funValue, argument: value)
 
         case .frameAwaitArg(let funValue, let outer):
             // The argument is now evaluated; apply
-            return try applyEvaluate(outer, function: funValue, argument: value)
+            return try applyEvaluate(outer.value, function: funValue, argument: value)
 
         case .frameForce(let outer):
-            return try forceEvaluate(outer, value: value)
+            return try forceEvaluate(outer.value, value: value)
 
-        case .frameConstr(let env, let tag, let remaining, var seen, let outer):
-            seen.append(value)
-            if remaining.isEmpty {
-                return .returning(outer, .constr(tag: tag, fields: seen))
+        case .frameConstr(let env, let tag, let remaining, let evaluated, let outer):
+            let fields = evaluated.adding(value)
+            guard let next = remaining.first else {
+                return .returning(outer.value, .constr(tag: tag, fields: NestedArray(fields.values)))
             }
-            let next = remaining[0]
-            let rest = Array(remaining.dropFirst())
-            return .compute(.frameConstr(env, tag, rest, seen, outer), env, next)
+            return .compute(.frameConstr(env, tag, remaining.dropFirst(), fields, outer), env, next)
 
         case .frameCases(let env, let branches, let outer):
+            if case .con(let constant) = value {
+                let (branch, fields) = try select(constant, from: branches)
+                guard !fields.isEmpty else { return .compute(outer.value, env, branch) }
+                return .compute(.frameCaseApplyFields(fields[...], outer), env, branch)
+            }
             guard case .constr(let tag, let fields) = value else {
                 throw MachineError.typeError("case: expected constr value")
             }
-            guard Int(tag) < branches.count else {
+            // A tag is any 64-bit number, so it need not fit an `Int`.
+            guard let branch = Int(exactly: tag), branch < branches.count else {
                 throw MachineError.missingCaseBranch(tag)
             }
             // Plutus semantics: case (constr tag f1..fn) b0..bm => [b_tag f1 ... fn]
             // Evaluate the selected branch, then apply each field as an argument.
             if fields.isEmpty {
-                return .compute(outer, env, branches[Int(tag)])
+                return .compute(outer.value, env, branches[branch])
             }
             // Compute the branch first; frameCaseApplyFields will apply fields after
-            return .compute(.frameCaseApplyFields(fields, outer), env, branches[Int(tag)])
+            return .compute(.frameCaseApplyFields(fields.array[...], outer), env, branches[branch])
 
         case .frameCaseApplyFields(var fields, let outer):
             // The branch has been evaluated to `value`; apply the next field.
             let nextField = fields.removeFirst()
             if fields.isEmpty {
                 // Last field: apply and continue with the outer context
-                return try applyEvaluate(outer, function: value, argument: nextField)
+                return try applyEvaluate(outer.value, function: value, argument: nextField)
             } else {
                 // More fields remain: apply this one and continue with remaining
                 return try applyEvaluate(.frameCaseApplyFields(fields, outer), function: value, argument: nextField)
@@ -263,15 +301,21 @@ public struct CEKMachine: Sendable {
             }
             args.append(argument)
             if args.count == fn.arity {
-                try spendBuiltinBudget(fn, arguments: args)
-                let result = try BuiltinRuntime.apply(fn, to: args, costModel: costModel, logs: &logs)
+                try spendBuiltinBudget(fn, arguments: args.array)
+                let result = try BuiltinRuntime.apply(fn, to: args.array, costModel: costModel, logs: &logs)
                 return .returning(ctx, result)
             } else {
                 return .returning(ctx, .partiallyApplied(fn, args, forces: forces))
             }
 
-        default:
-            throw MachineError.nonFunctionalApplication("\(function)")
+        // Name the kind of value only: describing the value itself recurses
+        // through it and writes out every use of a shared part.
+        case .con:
+            throw MachineError.nonFunctionalApplication("constant")
+        case .delay:
+            throw MachineError.nonFunctionalApplication("delay")
+        case .constr(let tag, _):
+            throw MachineError.nonFunctionalApplication("constr \(tag)")
         }
     }
 
@@ -286,8 +330,8 @@ public struct CEKMachine: Sendable {
             }
             forces += 1
             if forces == fn.forceCount && args.count == fn.arity {
-                try spendBuiltinBudget(fn, arguments: args)
-                let result = try BuiltinRuntime.apply(fn, to: args, costModel: costModel, logs: &logs)
+                try spendBuiltinBudget(fn, arguments: args.array)
+                let result = try BuiltinRuntime.apply(fn, to: args.array, costModel: costModel, logs: &logs)
                 return .returning(ctx, result)
             }
             return .returning(ctx, .partiallyApplied(fn, args, forces: forces))
@@ -299,25 +343,89 @@ public struct CEKMachine: Sendable {
 
     // MARK: — Budget tracking
 
-    private mutating func stepAndMaybeSpend(_ keyPath: KeyPath<MachineStepCosts, ExBudget>) throws {
-        let stepKind = stepIndex(keyPath)
-        unbudgetedSteps[stepKind, default: 0] += 1
-        if (unbudgetedSteps[stepKind] ?? 0) >= slippage {
+    /// The kinds of machine step that are charged in batches.
+    private enum StepKind: Int, CaseIterable {
+        case constant, variable, lambda, apply, delay, force, builtin, constr, kase
+    }
+
+    /// The branch that `case` takes for a constant, and what it is applied to.
+    ///
+    /// Possible from protocol version 11, for every Plutus version. `Data` can
+    /// be taken apart like this only in programs of Plutus Core 1.2.0, which
+    /// comes with version 12.
+    private func select(
+        _ constant: UPLCConstant, from branches: [Term<NamedDeBruijn>]
+    ) throws -> (branch: Term<NamedDeBruijn>, fields: [Value]) {
+        if let version = costModel.protocolMajorVersion, version < 11 {
+            throw MachineError.unavailable(
+                "case on a constant is available from protocol version 11, and this is version \(version).")
+        }
+        let index: UInt64
+        var fields: [Value] = []
+        // Most types have a fixed number of branches, and more of them fail.
+        let allowed: ClosedRange<Int>
+        switch constant {
+        case .unit:
+            (index, allowed) = (0, 1...1)
+        case .bool(let isTrue):
+            (index, allowed) = (isTrue ? 1 : 0, 1...2)
+        case .integer(let number):
+            guard let number = UInt64(exactly: number) else {
+                throw MachineError.typeError("case: no branch for \(number.signum() < 0 ? "a negative" : "so large an") integer")
+            }
+            (index, allowed) = (number, 0...Int.max)
+        case .list(let type, let items):
+            // The branch for a list with items comes first.
+            (index, allowed) = (items.isEmpty ? 1 : 0, 1...2)
+            if let first = items.first {
+                fields = [.con(first), .con(.list(type, items.removingFirst()))]
+            }
+        case .pair(_, _, let first, let second):
+            (index, allowed) = (0, 1...1)
+            fields = [.con(first), .con(second)]
+        default:
+            throw MachineError.typeError("case: not possible on a constant of this type")
+        }
+        guard allowed.contains(branches.count) else {
+            throw MachineError.typeError("case: \(branches.count) branches are too few or too many for the constant")
+        }
+        guard index < branches.count else { throw MachineError.missingCaseBranch(index) }
+        return (branches[Int(index)], fields)
+    }
+
+    private func checkConstructorsArePriced() throws {
+        guard costModel.pricesConstructors else {
+            throw MachineError.unavailable(
+                "constr and case are not priced by this cost model, so the script's "
+                + "Plutus version cannot use them.")
+        }
+    }
+
+    private mutating func stepAndMaybeSpend(_ kind: StepKind) throws {
+        unbudgetedSteps[kind.rawValue] += 1
+        if unbudgetedSteps[kind.rawValue] >= slippage {
             try spendUnbudgetedSteps()
         }
+    }
+
+    /// What the steps not yet charged cost.
+    private var unbudgetedCost: ExBudget {
+        var total = ExBudget(cpu: 0, mem: 0)
+        for kind in StepKind.allCases {
+            let count = unbudgetedSteps[kind.rawValue]
+            guard count > 0 else { continue }
+            let cost = stepCost(kind)
+            total.cpu = total.cpu +| cost.cpu *| count
+            total.mem = total.mem +| cost.mem *| count
+        }
+        return total
     }
 
     mutating func spendUnbudgetedSteps() throws {
         // Clear the batch before charging it, so a charge that runs out of
         // budget part way leaves nothing counted twice by `remainingBudget`.
-        let pending = unbudgetedSteps
-        unbudgetedSteps.removeAll()
-        var total = ExBudget(cpu: 0, mem: 0)
-        for (kind, count) in pending {
-            let stepCost = stepCostFor(kind)
-            total.cpu += stepCost.cpu * Int64(count)
-            total.mem += stepCost.mem * Int64(count)
-        }
+        let total = unbudgetedCost
+        for index in unbudgetedSteps.indices { unbudgetedSteps[index] = 0 }
         try spendBudget(total)
     }
 
@@ -330,7 +438,7 @@ public struct CEKMachine: Sendable {
         _ function: DefaultFunction, arguments: [Value]
     ) throws {
         try spendUnbudgetedSteps()
-        guard let cost = costModel.budget(for: function, arguments: arguments) else {
+        guard let cost = costModel.budget(for: function, arguments: arguments, remaining: budget) else {
             throw MachineError.typeError(
                 "builtin \(function) is not priced by this cost model, so the script's "
                 + "Plutus version cannot use it."
@@ -344,106 +452,138 @@ public struct CEKMachine: Sendable {
         try budget.spend(cpu: cost.cpu, mem: cost.mem)
     }
 
-    // MARK: — Step index helpers
-
-    private func stepIndex(_ keyPath: KeyPath<MachineStepCosts, ExBudget>) -> Int {
-        switch keyPath {
-        case \MachineStepCosts.startup:  return 9
-        case \MachineStepCosts.variable: return 1
-        case \MachineStepCosts.constant: return 0
-        case \MachineStepCosts.lambda:   return 2
-        case \MachineStepCosts.apply:    return 3
-        case \MachineStepCosts.delay:    return 4
-        case \MachineStepCosts.force:    return 5
-        case \MachineStepCosts.builtin:  return 6
-        case \MachineStepCosts.constr:   return 7
-        case \MachineStepCosts.kase:     return 8
-        default:                         return 0
-        }
-    }
-
-    private func stepCostFor(_ kind: Int) -> ExBudget {
-        let c = costModel.machineStepCosts
+    private func stepCost(_ kind: StepKind) -> ExBudget {
+        let costs = costModel.machineStepCosts
         switch kind {
-        case 0: return c.constant
-        case 1: return c.variable
-        case 2: return c.lambda
-        case 3: return c.apply
-        case 4: return c.delay
-        case 5: return c.force
-        case 6: return c.builtin
-        case 7: return c.constr
-        case 8: return c.kase
-        case 9: return c.startup
-        default: return ExBudget(cpu: 0, mem: 0)
+        case .constant: return costs.constant
+        case .variable: return costs.variable
+        case .lambda:   return costs.lambda
+        case .apply:    return costs.apply
+        case .delay:    return costs.delay
+        case .force:    return costs.force
+        case .builtin:  return costs.builtin
+        case .constr:   return costs.constr
+        case .kase:     return costs.kase
         }
     }
 
     // MARK: — Value → Term discharge (for result)
 
-    func dischargeTo(_ value: Value) throws -> Term<NamedDeBruijn> {
-        switch value {
-        case .con(let c):
-            return .constant(c)
-        case .delay(let body, let env):
-            return .delay(try dischargeTerm(body, env: env, depth: 0))
-        case .lambda(let param, let body, let env):
-            return .lambda(parameterName: param, body: try dischargeTerm(body, env: env, depth: 1))
-        case .partiallyApplied(let fn, let args, let forces):
-            // Reconstruct: wrap the builtin in the required number of force
-            // nodes, then apply the accumulated arguments left-to-right.
-            var term: Term<NamedDeBruijn> = .builtin(fn)
-            for _ in 0..<forces {
-                term = .force(term)
-            }
-            for arg in args {
-                term = .apply(function: term, argument: try dischargeTo(arg))
-            }
-            return term
-        case .constr(let tag, let fields):
-            return .constr(tag: tag, fields: try fields.map { try dischargeTo($0) })
-        }
-    }
+    /// The most nodes a value is written out to as a term.
+    static let resultNodeLimit = 1_000_000
 
-    /// Walk a term and substitute variables captured in the closure environment.
-    /// `depth` tracks how many binders (lambdas) we're inside relative to the closure.
-    /// Variables with index > depth are resolved from the captured environment.
-    private func dischargeTerm(
-        _ term: Term<NamedDeBruijn>,
-        env: Environment,
-        depth: UInt
+    /// Writes `value` out as a term, with the variables its closures captured
+    /// filled in.
+    ///
+    /// A value shares its parts, and the term repeats each one wherever it is
+    /// used, so the term can be exponentially larger than the value.
+    /// - Throws: ``MachineError/resultTooLarge(limit:)`` past `limit` nodes.
+    func discharge(
+        _ value: Value, limit: Int = CEKMachine.resultNodeLimit
     ) throws -> Term<NamedDeBruijn> {
-        switch term {
-        case .var(let ndb):
-            let idx = ndb.index.index
-            if idx > depth {
-                // This variable refers to something in the captured environment
-                let envIdx = DeBruijn(idx - depth)
-                if let val = try? env.lookup(envIdx) {
-                    return try dischargeTo(val)
-                }
-            }
-            return term
-        case .lambda(let param, let body):
-            return .lambda(parameterName: param, body: try dischargeTerm(body, env: env, depth: depth + 1))
-        case .apply(let f, let arg):
-            return .apply(
-                function: try dischargeTerm(f, env: env, depth: depth),
-                argument: try dischargeTerm(arg, env: env, depth: depth)
-            )
-        case .delay(let body):
-            return .delay(try dischargeTerm(body, env: env, depth: depth))
-        case .force(let body):
-            return .force(try dischargeTerm(body, env: env, depth: depth))
-        case .constant, .error, .builtin:
-            return term
-        case .constr(let tag, let fields):
-            return .constr(tag: tag, fields: try fields.map { try dischargeTerm($0, env: env, depth: depth) })
-        case .case(let arg, let branches):
-            return .case(
-                argument: try dischargeTerm(arg, env: env, depth: depth),
-                branches: try branches.map { try dischargeTerm($0, env: env, depth: depth) }
-            )
+        /// What is left to do. `term` and `value` add one finished term, and the
+        /// others replace the finished children they need with their parent.
+        enum Step {
+            case value(Value)
+            /// A term under `depth` lambdas of the closure that captured `env`.
+            case term(Term<NamedDeBruijn>, Environment, depth: UInt)
+            case delay
+            case force
+            case lambda(NamedDeBruijn)
+            case apply
+            case constr(tag: UInt64, count: Int)
+            case kase(count: Int)
         }
+        var steps: [Step] = [.value(value)]
+        var done: [Term<NamedDeBruijn>] = []
+        var nodes = 0
+
+        func takeLast(_ count: Int) -> [Term<NamedDeBruijn>] {
+            let terms = Array(done.suffix(count))
+            done.removeLast(count)
+            return terms
+        }
+
+        while let step = steps.popLast() {
+            switch step {
+            case .value(let value):
+                nodes += 1
+                switch value {
+                case .con(let c):
+                    done.append(.constant(c))
+                case .delay(let body, let env):
+                    steps.append(.delay)
+                    steps.append(.term(body, env, depth: 0))
+                case .lambda(let param, let body, let env):
+                    steps.append(.lambda(param))
+                    steps.append(.term(body, env, depth: 1))
+                case .partiallyApplied(let fn, let args, let forces):
+                    // The builtin in its forces, then its arguments in order.
+                    done.append(.builtin(fn))
+                    for arg in args.reversed() {
+                        steps.append(.apply)
+                        steps.append(.value(arg))
+                    }
+                    for _ in 0..<forces { steps.append(.force) }
+                case .constr(let tag, let fields):
+                    steps.append(.constr(tag: tag, count: fields.count))
+                    for field in fields.reversed() { steps.append(.value(field)) }
+                }
+
+            case .term(let term, let env, let depth):
+                nodes += 1
+                switch term {
+                case .var(let name):
+                    // Past the closure's own lambdas, it is a captured variable.
+                    if name.index.index > depth, let value = env.value(at: name.index.index - depth) {
+                        steps.append(.value(value))
+                    } else {
+                        done.append(term)
+                    }
+                case .lambda(let param, let body):
+                    steps.append(.lambda(param))
+                    steps.append(.term(body.value, env, depth: depth + 1))
+                case .apply(let f, let arg):
+                    steps.append(.apply)
+                    steps.append(.term(arg.value, env, depth: depth))
+                    steps.append(.term(f.value, env, depth: depth))
+                case .delay(let body):
+                    steps.append(.delay)
+                    steps.append(.term(body.value, env, depth: depth))
+                case .force(let body):
+                    steps.append(.force)
+                    steps.append(.term(body.value, env, depth: depth))
+                case .constant, .error, .builtin:
+                    done.append(term)
+                case .constr(let tag, let fields):
+                    steps.append(.constr(tag: tag, count: fields.count))
+                    for field in fields.reversed() { steps.append(.term(field, env, depth: depth)) }
+                case .case(let arg, let branches):
+                    steps.append(.kase(count: branches.count))
+                    for branch in branches.reversed() { steps.append(.term(branch, env, depth: depth)) }
+                    steps.append(.term(arg.value, env, depth: depth))
+                }
+
+            case .delay:
+                done.append(.delay(done.removeLast()))
+            case .force:
+                done.append(.force(done.removeLast()))
+            case .lambda(let param):
+                done.append(.lambda(parameterName: param, body: done.removeLast()))
+            case .apply:
+                let argument = done.removeLast()
+                done.append(.apply(function: done.removeLast(), argument: argument))
+            case .constr(let tag, let count):
+                done.append(.constr(tag: tag, fields: takeLast(count)))
+            case .kase(let count):
+                let branches = takeLast(count)
+                done.append(.case(argument: done.removeLast(), branches: branches))
+            }
+            // Steps waiting are nodes too, so a wide value cannot outgrow it.
+            if nodes + steps.count > 2 * limit || nodes > limit {
+                throw MachineError.resultTooLarge(limit: limit)
+            }
+        }
+        return done.removeLast()
     }
 }

@@ -44,9 +44,11 @@ private enum DecodeFrame {
     case force
     case applyFunction
     case applyArgument(function: Term<NamedDeBruijn>)
-    case constr(tag: UInt64, fields: [Term<NamedDeBruijn>])
+    /// Its fields so far are the last entry of the decoder's `children`.
+    case constr(tag: UInt64)
     case caseArgument
-    case caseBranches(argument: Term<NamedDeBruijn>, branches: [Term<NamedDeBruijn>])
+    /// Its branches so far are the last entry of the decoder's `children`.
+    case caseBranches(argument: Term<NamedDeBruijn>)
 }
 
 /// Decodes one term with an explicit frame stack rather than recursion, so
@@ -54,6 +56,10 @@ private enum DecodeFrame {
 /// exactly the same order as a recursive pre-order decode.
 private func decodeTerm(_ r: inout BitReader) throws -> Term<NamedDeBruijn> {
     var frames: [DecodeFrame] = []
+    // The fields and branches being collected, innermost last. They are kept
+    // out of the frames so that adding one never copies the others.
+    var children: [[Term<NamedDeBruijn>]] = []
+    var constants = ConstantBudget(limit: 16 * r.bitCount)
     while true {
         var term: Term<NamedDeBruijn>
         let tag = try r.readBits(count: 4)
@@ -71,7 +77,7 @@ private func decodeTerm(_ r: inout BitReader) throws -> Term<NamedDeBruijn> {
             frames.append(.applyFunction)
             continue
         case 4: // Constant
-            term = .constant(try decodeConstant(&r))
+            term = .constant(try decodeConstant(&r, &constants))
         case 5: // Force
             frames.append(.force)
             continue
@@ -89,7 +95,8 @@ private func decodeTerm(_ r: inout BitReader) throws -> Term<NamedDeBruijn> {
                 term = .constr(tag: constrTag, fields: [])
                 break
             }
-            frames.append(.constr(tag: constrTag, fields: []))
+            frames.append(.constr(tag: constrTag))
+            children.append([])
             continue
         case 9: // Case
             frames.append(.caseArgument)
@@ -114,34 +121,48 @@ private func decodeTerm(_ r: inout BitReader) throws -> Term<NamedDeBruijn> {
                 break reduce
             case .applyArgument(let function):
                 term = .apply(function: function, argument: term)
-            case .constr(let tag, var fields):
-                fields.append(term)
+            case .constr(let tag):
+                children[children.count - 1].append(term)
                 if try r.readBit() {
-                    frames.append(.constr(tag: tag, fields: fields))
+                    frames.append(.constr(tag: tag))
                     break reduce
                 }
-                term = .constr(tag: tag, fields: fields)
+                term = .constr(tag: tag, fields: children.removeLast())
             case .caseArgument:
                 if try r.readBit() {
-                    frames.append(.caseBranches(argument: term, branches: []))
+                    frames.append(.caseBranches(argument: term))
+                    children.append([])
                     break reduce
                 }
                 term = .case(argument: term, branches: [])
-            case .caseBranches(let argument, var branches):
-                branches.append(term)
+            case .caseBranches(let argument):
+                children[children.count - 1].append(term)
                 if try r.readBit() {
-                    frames.append(.caseBranches(argument: argument, branches: branches))
+                    frames.append(.caseBranches(argument: argument))
                     break reduce
                 }
-                term = .case(argument: argument, branches: branches)
+                term = .case(argument: argument, branches: children.removeLast())
             }
         }
     }
 }
 
-private func decodeConstant(_ r: inout BitReader) throws -> UPLCConstant {
-    let type_ = try decodeConstantType(&r)
-    return try decodeConstantValue(&r, type_)
+/// How many more values the constants of a program may hold.
+private struct ConstantBudget {
+    let limit: Int
+    private var used = 0
+
+    init(limit: Int) { self.limit = limit }
+
+    mutating func spend() throws {
+        used += 1
+        guard used <= limit else { throw FlatDecodingError.constantsTooLarge(limit: limit) }
+    }
+}
+
+private func decodeConstant(_ r: inout BitReader, _ budget: inout ConstantBudget) throws -> UPLCConstant {
+    let type = try decodeConstantType(&r)
+    return try decodeConstantValue(&r, type, &budget)
 }
 
 /// Read the flat type-tag list (each element preceded by a `1` bit, terminated by `0`).
@@ -150,45 +171,17 @@ private func decodeConstantType(_ r: inout BitReader) throws -> UPLCType {
     while try r.readBit() {
         tags.append(try r.readBits(count: 4))
     }
-    return try parseTypeTagSequence(tags[...])
-}
-
-private func parseTypeTagSequence(_ tags: ArraySlice<UInt64>) throws -> UPLCType {
-    guard let first = tags.first else { throw FlatDecodingError.invalidConstantType(0) }
-    switch first {
-    case 0: return .integer
-    case 1: return .byteString
-    case 2: return .string
-    case 3: return .unit
-    case 4: return .bool
-    case 7:
-        guard tags.count >= 2 else { throw FlatDecodingError.invalidConstantType(7) }
-        let second = tags[tags.index(after: tags.startIndex)]
-        if second == 5 {
-            let inner = try parseTypeTagSequence(tags.dropFirst(2))
-            return .list(inner)
-        } else if second == 7 {
-            guard tags.count >= 3, tags[tags.index(tags.startIndex, offsetBy: 2)] == 6 else {
-                throw FlatDecodingError.invalidConstantType(7)
-            }
-            // Split remaining tags into two type sequences (each terminated by their own structure)
-            let rest = tags.dropFirst(3)
-            let (t1, remainder) = try splitType(rest)
-            let t2 = try parseTypeTagSequence(remainder)
-            return .pair(t1, t2)
-        } else {
-            throw FlatDecodingError.invalidConstantType(second)
-        }
-    case 8:  return .data
-    case 9:  return .bls12_381G1Element
-    case 10: return .bls12_381G2Element
-    case 11: return .bls12_381MlResult
-    default: throw FlatDecodingError.invalidConstantType(first)
-    }
+    let (type, rest) = try splitType(tags[...], depth: 0)
+    // The tags spell out one type and nothing more.
+    if let extra = rest.first { throw FlatDecodingError.invalidConstantType(extra) }
+    return type
 }
 
 /// Split a flat type tag sequence into the first complete type and the remainder.
-private func splitType(_ tags: ArraySlice<UInt64>) throws -> (UPLCType, ArraySlice<UInt64>) {
+private func splitType(_ tags: ArraySlice<UInt64>, depth: Int) throws -> (UPLCType, ArraySlice<UInt64>) {
+    guard depth <= UPLCType.maximumDepth else {
+        throw FlatDecodingError.constantTypeTooDeep(limit: UPLCType.maximumDepth)
+    }
     guard let first = tags.first else { throw FlatDecodingError.invalidConstantType(0) }
     switch first {
     case 0: return (.integer,            tags.dropFirst())
@@ -199,13 +192,15 @@ private func splitType(_ tags: ArraySlice<UInt64>) throws -> (UPLCType, ArraySli
     case 7:
         guard tags.count >= 2 else { throw FlatDecodingError.invalidConstantType(7) }
         let second = tags[tags.index(after: tags.startIndex)]
-        if second == 5 {
-            let (inner, rest) = try splitType(tags.dropFirst(2))
-            return (.list(inner), rest)
+        if second == 5 || second == 12 {
+            let (inner, rest) = try splitType(tags.dropFirst(2), depth: depth + 1)
+            return (second == 5 ? .list(inner) : .array(inner), rest)
         } else if second == 7 {
-            guard tags.count >= 3 else { throw FlatDecodingError.invalidConstantType(7) }
-            let (t1, rest1) = try splitType(tags.dropFirst(3))
-            let (t2, rest2) = try splitType(rest1)
+            guard tags.count >= 3, tags[tags.index(tags.startIndex, offsetBy: 2)] == 6 else {
+                throw FlatDecodingError.invalidConstantType(7)
+            }
+            let (t1, rest1) = try splitType(tags.dropFirst(3), depth: depth + 1)
+            let (t2, rest2) = try splitType(rest1, depth: depth + 1)
             return (.pair(t1, t2), rest2)
         } else {
             throw FlatDecodingError.invalidConstantType(second)
@@ -214,11 +209,15 @@ private func splitType(_ tags: ArraySlice<UInt64>) throws -> (UPLCType, ArraySli
     case 9:  return (.bls12_381G1Element,  tags.dropFirst())
     case 10: return (.bls12_381G2Element,  tags.dropFirst())
     case 11: return (.bls12_381MlResult,   tags.dropFirst())
+    case 13: return (.value,               tags.dropFirst())
     default: throw FlatDecodingError.invalidConstantType(first)
     }
 }
 
-private func decodeConstantValue(_ r: inout BitReader, _ type_: UPLCType) throws -> UPLCConstant {
+private func decodeConstantValue(
+    _ r: inout BitReader, _ type_: UPLCType, _ budget: inout ConstantBudget
+) throws -> UPLCConstant {
+    try budget.spend()
     switch type_ {
     case .integer:
         return .integer(try readBigInt(&r))
@@ -226,7 +225,7 @@ private func decodeConstantValue(_ r: inout BitReader, _ type_: UPLCType) throws
         return .byteString(Data(try readByteString(&r)))
     case .string:
         let bytes = try readByteString(&r)
-        guard let s = String(bytes: bytes, encoding: .utf8) else {
+        guard let s = String(exactUTF8: bytes) else {
             throw FlatDecodingError.invalidUTF8
         }
         return .string(s)
@@ -234,54 +233,65 @@ private func decodeConstantValue(_ r: inout BitReader, _ type_: UPLCType) throws
         return .unit
     case .bool:
         return .bool(try r.readBit())
-    case .list(let elemType):
+    case .list(let elemType), .array(let elemType):
         var items = [UPLCConstant]()
         while try r.readBit() {
-            items.append(try decodeConstantValue(&r, elemType))
+            items.append(try decodeConstantValue(&r, elemType, &budget))
         }
+        if case .array = type_ { return .array(elemType, items) }
         return .list(elemType, items)
+    case .value:
+        return .value(try UPLCValue(list: decodeConstantValue(&r, UPLCValue.listType, &budget)))
     case .pair(let t1, let t2):
-        let a = try decodeConstantValue(&r, t1)
-        let b = try decodeConstantValue(&r, t2)
+        let a = try decodeConstantValue(&r, t1, &budget)
+        let b = try decodeConstantValue(&r, t2, &budget)
         return .pair(t1, t2, a, b)
     case .data:
         let bytes = try readByteString(&r)
         let pd = try PlutusData.fromCBOR(data: Data(bytes))
         return .data(pd)
-    case .bls12_381G1Element:
-        return .bls12_381G1Element(Data(try r.readBytes(count: 48)))
-    case .bls12_381G2Element:
-        return .bls12_381G2Element(Data(try r.readBytes(count: 96)))
-    case .bls12_381MlResult:
-        return .bls12_381MlResult(Data(try r.readBytes(count: 576)))
+    case .bls12_381G1Element, .bls12_381G2Element, .bls12_381MlResult:
+        throw FlatDecodingError.unsupportedConstant(PrettyPrinter().printType(type_))
     }
 }
 
 // MARK: — Flat integer decoding
 
+/// Reads a number of at most 64 bits, as the ledger holds variables and tags.
 private func readUInt(_ r: inout BitReader) throws -> UInt {
     var result: UInt64 = 0
     var shift = 0
-    repeat {
+    while true {
         let more = try r.readBit()
         let chunk = try r.readBits(count: 7)
+        // The tenth group has one bit of room, and must be the last.
+        if shift == 63, more || chunk > 1 { throw FlatDecodingError.integerOverflow }
         result |= chunk << shift
+        if !more { return UInt(result) }
         shift += 7
-        if !more { break }
-    } while true
-    return UInt(result)
+    }
 }
 
 private func readBigInt(_ r: inout BitReader) throws -> BigInt {
-    var result = BigUInt(0)
-    var shift = 0
-    repeat {
-        let more = try r.readBit()
-        let chunk = try r.readBits(count: 7)
-        result |= BigUInt(chunk) << shift
-        shift += 7
-        if !more { break }
-    } while true
+    // Gathered into words, so that a long number takes time in proportion to
+    // its length.
+    var words: [UInt] = []
+    var word: UInt = 0
+    var used = 0
+    var more = true
+    while more {
+        more = try r.readBit()
+        let chunk = UInt(try r.readBits(count: 7))
+        word |= chunk << used
+        used += 7
+        if used >= UInt.bitWidth {
+            words.append(word)
+            used -= UInt.bitWidth
+            word = chunk >> (7 - used)
+        }
+    }
+    words.append(word)
+    let result = BigUInt(words: words)
     // Undo ZigZag: if LSB == 1 → negative, else positive
     if result & 1 == 1 {
         return BigInt(-(BigInt(result >> 1) + 1))

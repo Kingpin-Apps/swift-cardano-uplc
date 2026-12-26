@@ -5,7 +5,8 @@ import SwiftCardanoCore
 
 /// Terms nested far deeper than any call stack could recurse through. Each test
 /// runs on a Swift-concurrency cooperative thread (a small stack, around 512 KB),
-/// where a recursive printer overflowed on a real mainnet validator.
+/// where a recursive printer overflowed on a real mainnet validator. The terms
+/// are simply dropped at the end, which must not recurse either.
 @Suite("Deep terms")
 struct DeepTermTests {
     static let depth = 100_000
@@ -13,16 +14,16 @@ struct DeepTermTests {
     @Test func compactPrintsDeepTerm() async throws {
         let matches = await Task.detached {
             let chain = DeepChain(depth: Self.depth)
-            var term = chain.namedDeBruijnTerm()
+            let term = chain.namedDeBruijnTerm()
             let printed = PrettyPrinter().printCompact(term)
-            dismantle(&term)
             return printed == chain.expectedCompact
         }.value
         #expect(matches)
     }
 
     @Test func indentedPrintsDeepTerm() async throws {
-        // Indented output grows with the square of the depth, so go less deep.
+        // Beyond 100 levels the indentation stays as it is, or the text would
+        // grow with the square of the depth.
         let depth = 2_000
         let lines = await Task.detached {
             var term = Term<NamedDeBruijn>.var(NamedDeBruijn(text: "i", index: DeBruijn(1)))
@@ -30,12 +31,11 @@ struct DeepTermTests {
                 term = .lambda(parameterName: NamedDeBruijn(text: "i", index: DeBruijn(0)), body: term)
             }
             let printed = PrettyPrinter().printNamedDeBruijn(term)
-            dismantle(&term)
             return printed.split(separator: "\n", omittingEmptySubsequences: false)
         }.value
         #expect(lines.count == 2 * depth + 1)
         #expect(lines.first == "(lam i_0")
-        #expect(lines[depth] == String(repeating: " ", count: 2 * depth) + "i_1")
+        #expect(lines[depth] == String(repeating: " ", count: 200) + "i_1")
         #expect(lines.last == ")")
     }
 
@@ -45,25 +45,20 @@ struct DeepTermTests {
             let converter = DeBruijnConverter()
             let version: (UInt, UInt, UInt) = (1, 1, 0)
 
-            var named = chain.namedTerm()
-            var deBruijn = try converter.convert(NamedProgram(version: version, term: named)).term
-            dismantle(&named)
+            let named = chain.namedTerm()
+            let deBruijn = try converter.convert(NamedProgram(version: version, term: named)).term
 
             let bytes = try FlatEncoder().encode(DeBruijnProgram(version: version, term: deBruijn))
-            dismantle(&deBruijn)
 
-            var decoded = try FlatDecoder().decode(bytes).term
-            var stripped = try converter.convertFromNamed(
+            let decoded = try FlatDecoder().decode(bytes).term
+            let stripped = try converter.convertFromNamed(
                 NamedDeBruijnProgram(version: version, term: decoded)
             ).term
             let decodedPrint = PrettyPrinter().printCompact(decoded)
-            dismantle(&decoded)
 
             let reencoded = try FlatEncoder().encode(DeBruijnProgram(version: version, term: stripped))
-            var renamed = try converter.convertToNamed(DeBruijnProgram(version: version, term: stripped)).term
-            dismantle(&stripped)
+            let renamed = try converter.convertToNamed(DeBruijnProgram(version: version, term: stripped)).term
             let renamedPrint = PrettyPrinter().printCompact(renamed)
-            dismantle(&renamed)
 
             return (
                 decoded: decodedPrint == chain.expectedCompact,
@@ -83,13 +78,10 @@ struct DeepTermTests {
             let version: (UInt, UInt, UInt) = (1, 1, 0)
             var parser = UPLCParser()
 
-            var named = try parser.parse(chain.source).term
-            var deBruijn = try converter.convert(NamedProgram(version: version, term: named)).term
-            dismantle(&named)
-            var renamed = try converter.convertToNamed(DeBruijnProgram(version: version, term: deBruijn)).term
-            dismantle(&deBruijn)
+            let named = try parser.parse(chain.source).term
+            let deBruijn = try converter.convert(NamedProgram(version: version, term: named)).term
+            let renamed = try converter.convertToNamed(DeBruijnProgram(version: version, term: deBruijn)).term
             let printed = PrettyPrinter().printCompact(renamed)
-            dismantle(&renamed)
             return printed == chain.expectedCompact
         }.value
         #expect(matches)
@@ -105,11 +97,9 @@ struct DeepTermTests {
             let literal = prefix.reversed().joined() + "I 7" + suffix.joined()
 
             var parser = UPLCParser()
-            var term = try parser.parse("(program 1.1.0 (con data (\(literal))))").term
-            guard case .constant(.data(var data)) = term else { return false }
-            term = .error
+            let term = try parser.parse("(program 1.1.0 (con data (\(literal))))").term
+            guard case .constant(.data(let data)) = term else { return false }
             let printed = PrettyPrinter().printPlutusData(data)
-            dismantle(&data)
             return printed == literal
         }.value
         #expect(matches)
@@ -125,13 +115,12 @@ struct DeepTermTests {
                     prefix = "List [" + prefix
                     suffix += ", B #ab]"
                 } else {
-                    data = .constructor(Constr(tag: 122, fields: [data]))
+                    data = .constructor(Constr(tag: 1, fields: [data]))
                     prefix = "Constr 1 [" + prefix
                     suffix += "]"
                 }
             }
             let printed = PrettyPrinter().printPlutusData(data)
-            dismantle(&data)
             return printed == prefix + "I 7" + suffix
         }.value
         #expect(matches)
@@ -217,51 +206,112 @@ private struct DeepChain {
     }
 }
 
-// MARK: — Tearing deep values down
+/// Freeing must not recurse for any shape that can nest, on a thread with a
+/// small stack. Debug and release builds keep copies for different lengths of
+/// time, so run these in both.
+@Suite("Freeing deep values")
+struct FreeingTests {
+    static let depth = 100_000
+    static let shapes = 0..<10
 
-/// Release a deep term one node at a time, leaving `.error` in its place.
-/// Dropping the last reference to it would free the nodes recursively and
-/// overflow the stack on its own.
-private func dismantle<T>(_ term: inout Term<T>) {
-    var pending = [term]
-    term = .error
-    while let node = pending.popLast() {
-        switch node {
-        case .delay(let body), .force(let body), .lambda(_, let body):
-            pending.append(body)
-        case .apply(let f, let arg):
-            pending.append(f)
-            pending.append(arg)
-        case .constr(_, let fields):
-            pending.append(contentsOf: fields)
-        case .case(let arg, let branches):
-            pending.append(arg)
-            pending.append(contentsOf: branches)
-        case .var, .constant, .error, .builtin:
-            break
+    private static func nest<T: Hashable & Sendable>(_ shape: Int, _ term: Term<T>, _ name: T) -> Term<T> {
+        switch shape {
+        case 0: return .delay(term)
+        case 1: return .force(term)
+        case 2: return .lambda(parameterName: name, body: term)
+        case 3: return .apply(function: term, argument: .constant(.unit))
+        case 4: return .apply(function: .delay(.error), argument: term)
+        case 5: return .constr(tag: 0, fields: [.error, term, .delay(.error)])
+        case 6: return .case(argument: term, branches: [.error])
+        case 7: return .case(argument: .error, branches: [.error, term])
+        // Shared, so freed only with the second.
+        case 8: return .apply(function: term, argument: term)
+        default: return .constr(tag: 0, fields: [term, .delay(term)])
         }
     }
-}
 
-/// Release deep PlutusData one node at a time (see `dismantle(_:)` for terms).
-private func dismantle(_ data: inout PlutusData) {
-    var pending = [data]
-    data = .bigInt(.int(0))
-    while let node = pending.popLast() {
-        switch node {
-        case .constructor(let c):
-            pending.append(contentsOf: c.fields)
-        case .array(let items):
-            pending.append(contentsOf: items)
-        case .indefiniteArray(let items):
-            pending.append(contentsOf: items.map { $0 })
-        case .map(let entries), .indefiniteMap(let entries):
-            for (key, value) in entries {
-                pending.append(key)
-                pending.append(value)
+    private static func build<T: Hashable & Sendable>(_ shape: Int, _ name: T) {
+        var term = Term<T>.error
+        for _ in 0..<depth { term = nest(shape, term, name) }
+    }
+
+    @Test(arguments: shapes) func terms(shape: Int) async {
+        await Task.detached {
+            Self.build(shape, NamedDeBruijn(text: "i", index: DeBruijn(0)))
+            Self.build(shape, DeBruijn(0))
+            Self.build(shape, Name(text: "i", unique: Unique(0)))
+        }.value
+    }
+
+    @Test(arguments: 0..<5) func values(shape: Int) async {
+        await Task.detached {
+            var value = Value.con(.unit)
+            for _ in 0..<Self.depth {
+                switch shape {
+                case 0: value = .delay(.error, Environment().extend(with: value))
+                case 1:
+                    value = .lambda(
+                        parameterName: NamedDeBruijn(text: "i", index: DeBruijn(0)), body: .error,
+                        env: Environment().extend(with: .con(.unit)).extend(with: value).extend(with: value))
+                case 2: value = .partiallyApplied(.mkCons, [value], forces: 1)
+                case 3: value = .constr(tag: 0, fields: [value, .con(.unit), value])
+                default: value = .constr(tag: 0, fields: [.delay(.error, Environment().extend(with: value))])
+                }
             }
-        case .bigInt, .bytes:
-            break
+        }.value
+    }
+
+    @Test func environmentsFramesAndLists() async {
+        await Task.detached {
+            var environment = Environment()
+            var context = Context.noFrame
+            var list = ConstantList()
+            for _ in 0..<Self.depth {
+                environment = environment.extend(with: .con(.unit))
+                context = .frameAwaitArg(.delay(.error, environment), Nested(context))
+                list = list.adding(.unit)
+            }
+        }.value
+    }
+
+    /// Each node holds something else that is freed with it, before or after
+    /// the child it nests through.
+    @Test(arguments: 0..<4) func nodesWithOtherParts(shape: Int) async {
+        await Task.detached {
+            func own() -> SwiftCardanoUPLC.Value {
+                let inner = Environment().extend(with: .con(.unit)).extend(with: .constr(tag: 0, fields: [.con(.unit)]))
+                return .delay(.delay(.delay(.error)), inner)
+            }
+            var context = Context.noFrame
+            var value = own()
+            for _ in 0..<Self.depth {
+                switch shape {
+                case 0: context = .frameAwaitArg(own(), Nested(context))
+                case 1:
+                    context = .frameAwaitFunTerm(
+                        Environment().extend(with: own()).extend(with: own()), .delay(.error), Nested(context))
+                case 2:
+                    context = .frameConstr(
+                        Environment().extend(with: own()), 0, [.delay(.error)], EvaluatedFields().adding(own()),
+                        Nested(context))
+                default:
+                    value = .lambda(
+                        parameterName: NamedDeBruijn(text: "i", index: DeBruijn(0)), body: .delay(.delay(.error)),
+                        env: Environment().extend(with: own()).extend(with: value).extend(with: own()))
+                }
+            }
+        }.value
+    }
+
+    /// Several threads letting go of the same parts at the same time.
+    @Test func sharedBetweenThreads() async {
+        for _ in 0..<20 {
+            var term = Term<DeBruijn>.error
+            for level in 0..<5_000 { term = Self.nest(level % 10, term, DeBruijn(0)) }
+            let shared = term
+            await withTaskGroup(of: Void.self) { group in
+                for _ in 0..<8 { group.addTask { _ = Term<DeBruijn>.delay(shared) } }
+            }
         }
     }
 }

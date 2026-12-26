@@ -123,6 +123,26 @@ evaluation.logs           // trace messages, up to the failure
 evaluation.consumedBudget // what it spent, even past the limit
 ```
 
+A script that passes with a result of over a million nodes has no result term:
+`run` throws `MachineError.resultTooLarge`, and `evaluate` puts it in `outcome`
+with `succeeded` still true.
+
+#### Matching on terms
+
+A term holds its children in a `Nested`, which frees any depth of them safely.
+Build terms from plain terms, and read a matched child's `value`:
+
+```swift
+let term: Term<NamedDeBruijn> = .delay(.constant(.unit))
+if case .delay(let body) = term {
+    print(PrettyPrinter().printCompact(body.value))
+}
+```
+
+The items of a list constant are a `ConstantList`, a collection that shares its
+storage with the lists made from it. BLS points are a `BLSG1Element` and a
+`BLSG2Element`: make one with `init(compressed:)`, and read `compressed` back.
+
 Pass a `CEKObserver` to see each step — every term computed and value returned,
 each builtin with its cost, each trace message and how the run ended. An
 unobserved run costs nothing extra.
@@ -172,6 +192,11 @@ let decoded: NamedDeBruijnProgram = try FlatDecoder().decode(flatBytes)
 let decodedFromHex = try FlatDecoder().decodeHex(hex)
 ```
 
+The decoder refuses what the ledger refuses: bytes after the program, constants of
+a malformed type and BLS constants, which have no flat form. It also has a limit of
+its own: a program whose constants hold far more values than it has bits throws
+`FlatDecodingError.constantsTooLarge`, as units take no bits at all.
+
 ### Phase-Two transaction validation
 
 `PhaseTwo` evaluates all Plutus scripts in a Cardano transaction concurrently:
@@ -194,8 +219,24 @@ if result.success {
     for r in result.redeemers where !r.passed {
         print("Redeemer \(r.index) failed: \(r.error!)")
     }
+    for missing in result.missingRedeemers {
+        print("No redeemer for \(missing.tag) \(missing.index)")
+    }
 }
 ```
+
+`success` means that every script passed and none that must run lacks a redeemer.
+`isValid` also needs the transaction to be marked valid. An input you did not
+resolve is in `unresolvedInputs`, as what locks it is not known.
+
+Each script may spend a whole transaction's budget, which is how you find out what
+to declare; `RedeemerResult.exceedsDeclaredUnits` tells you when it spent more than
+its redeemer declares. To check a finished transaction the way a node does, pass
+`enforcingDeclaredUnits: true`.
+
+A script fails, as on chain, when it uses a builtin, term or program version that
+its language does not have under the protocol version, when it has a free variable,
+or when a V3 script returns anything but unit.
 
 All six redeemer purposes are evaluated: spending, minting, reward withdrawal,
 certificate (`Publishing`), vote and proposal. The script context each one gets is
@@ -297,7 +338,7 @@ flat bytes ───────────────────────
 
 ## Built-in functions
 
-UPLC ships with 86 built-in functions covering:
+UPLC supports the 101 built-in functions of protocol version 11, covering:
 
 | Category | Examples |
 |----------|---------|
@@ -306,10 +347,13 @@ UPLC ships with 86 built-in functions covering:
 | Byte strings | `appendByteString`, `sliceByteString`, `lengthOfByteString`, `indexByteString` |
 | Strings | `appendString`, `equalsString`, `encodeUtf8`, `decodeUtf8` |
 | Cryptography | `sha2_256`, `blake2b_256`, `blake2b_224`, `sha3_256`, `keccak_256`, `verifyEd25519Signature`, `verifyEcdsaSecp256k1Signature`, `verifySchnorrSecp256k1Signature` |
-| BLS12-381 | `bls12_381_G1_add`, `bls12_381_G2_neg`, `bls12_381_millerLoop`, `bls12_381_finalVerify` |
+| BLS12-381 | `bls12_381_G1_add`, `bls12_381_G2_neg`, `bls12_381_millerLoop`, `bls12_381_finalVerify`, `bls12_381_G1_multiScalarMul` |
 | Plutus Data | `constrData`, `mapData`, `listData`, `iData`, `bData`, `unConstrData`, `equalsData` |
 | Control | `ifThenElse`, `chooseList`, `trace` |
 | Bitwise (V3) | `integerToByteString`, `byteStringToInteger`, `andByteString`, `orByteString`, `xorByteString` |
+| Arrays and lists (protocol 11) | `listToArray`, `indexArray`, `lengthOfArray`, `dropList` |
+| Value (protocol 11) | `insertCoin`, `lookupCoin`, `unionValue`, `valueContains`, `valueData`, `unValueData`, `scaleValue` |
+| Modular arithmetic (protocol 11) | `expModInteger` |
 
 ---
 
@@ -325,7 +369,7 @@ The test suite includes:
 swift test
 ```
 
-All 204 tests pass against the [Plutus conformance test suite](https://github.com/IntersectMBO/plutus/tree/master/plutus-conformance).
+The tests pass against the [Plutus conformance test suite](https://github.com/IntersectMBO/plutus/tree/master/plutus-conformance).
 
 ---
 

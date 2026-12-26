@@ -37,6 +37,22 @@ guard result.success else {
 print("All scripts passed. Remaining budgets: \(result.redeemers.map(\.remainingBudget))")
 ```
 
+### When a transaction passes
+
+``PhaseTwoResult/success`` is true when every script passed and
+``PhaseTwoResult/missingRedeemers`` is empty. ``PhaseTwoResult/isValid`` also needs
+the transaction to be marked valid. Look at ``PhaseTwoResult/unresolvedInputs`` as
+well: what locks an input that you did not resolve is not known.
+
+A script may normally spend a whole transaction's budget, so that you can find out
+what to declare. Pass `enforcingDeclaredUnits: true` to give each script only what
+its redeemer declares, as a node does.
+
+A script also fails, without running, when its bytes are not one CBOR byte string,
+when it has a free variable, and when it holds a builtin, term or program version
+that its language does not have under the protocol version. A V3 script fails when
+it returns anything but unit.
+
 ### Supported redeemer tags
 
 | Tag | Notes |
@@ -156,16 +172,41 @@ Two orderings are worth calling out, because a context can hold both at once:
 ### How a builtin is priced depends on the protocol version
 
 Plutus calls this a builtin semantics *variant*, and it depends on the language
-and the protocol version together: V1 and V2 are priced by variant A up to the
-Chang hard fork and variant B since, while V3 uses variant C. Variant B charges
-`multiplyInteger` by the *product* of its argument sizes where A charges by their
-*sum*, and prices `verifyEd25519Signature` by the size of the message rather than
-the signature.
+and the protocol version together:
 
-Plutus also defines variants D and E for a later hard fork. They are deliberately
-not used here: mainnet at major version 11 still prices V3 by variant C, which a
-transaction calling `divideInteger` nine times and `modInteger` nineteen times
-confirms to the step.
+| Protocol version | V1 and V2 | V3 |
+|---|---|---|
+| up to 8 | A | |
+| 9 and 10 | B | C |
+| from 11 | D | E |
+
+Variant B charges `multiplyInteger` by the *product* of its argument sizes where A
+charges by their *sum*, and prices `verifyEd25519Signature` by the size of the
+message rather than the signature. Variants D and E charge `divideInteger` and
+`modInteger` in full when the first number is shorter than the second, where the
+earlier ones charge a small constant. D also prices the memory of `modInteger` and
+`remainderInteger` by the size of the second number alone.
+
+From version 11, `appendString`, `equalsString` and `encodeUtf8` also measure text by
+the length of its UTF-8 form divided by four, where they counted characters before.
+
+### Builtins limit the size of their arguments from protocol version 11
+
+A script fails when it gives most builtins a byte string over 65,536 bytes
+(4,096 for `writeBits`) or an integer that needs more than 262,144 bits. Scalars
+for BLS points may have 4,096 bits, and the distance of a shift or rotation 64.
+The error is ``MachineError/argumentTooLarge(_:)``. Version 12 keeps all of these
+but the limit on integers.
+
+### Arrays, values and `case` on constants need protocol version 11
+
+Version 11 adds 14 builtins to V1, V2 and V3: `expModInteger`, `dropList`, the
+array builtins, `multiScalarMul` for BLS points and the `Value` builtins. From the
+same version, `case` also takes a constant that is a unit, bool, integer, list or
+pair. Both fail before version 11. The builtins of version 12 are not supported.
+
+The protocol version comes from the protocol parameters. A `CostModel` built
+without one, such as the placeholder, sets no limits.
 
 ### Checking the context against the ledger
 

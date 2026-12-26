@@ -51,21 +51,21 @@ private func encodeTerm(_ w: inout BitWriter, _ term: Term<DeBruijn>) throws {
             writeUInt(&w, idx.index)
         case .delay(let body):
             w.writeBits(0b0001, count: 4)
-            work.append(.term(body))
+            work.append(.term(body.value))
         case .lambda(_, let body):
             w.writeBits(0b0010, count: 4)
             // binder: nothing written (DeBruijn binder encodes as zero bytes in Rust)
-            work.append(.term(body))
+            work.append(.term(body.value))
         case .apply(let f, let arg):
             w.writeBits(0b0011, count: 4)
-            work.append(.term(arg))
-            work.append(.term(f))
+            work.append(.term(arg.value))
+            work.append(.term(f.value))
         case .constant(let c):
             w.writeBits(0b0100, count: 4)
             try encodeConstant(&w, c)
         case .force(let body):
             w.writeBits(0b0101, count: 4)
-            work.append(.term(body))
+            work.append(.term(body.value))
         case .error:
             w.writeBits(0b0110, count: 4)
         case .builtin(let fn):
@@ -73,18 +73,18 @@ private func encodeTerm(_ w: inout BitWriter, _ term: Term<DeBruijn>) throws {
             w.writeBits(UInt64(fn.rawValue), count: 7)
         case .constr(let tag, let fields):
             w.writeBits(0b1000, count: 4)
-            writeUInt(&w, UInt(tag))
+            writeUInt64(&w, tag)
             appendTermList(&work, fields)
         case .case(let arg, let branches):
             w.writeBits(0b1001, count: 4)
             appendTermList(&work, branches)
-            work.append(.term(arg))
+            work.append(.term(arg.value))
         }
     }
 }
 
 /// Push a flat term list (1-bit per element, terminated by 0) so it pops in order.
-private func appendTermList(_ work: inout [EncodeItem], _ terms: [Term<DeBruijn>]) {
+private func appendTermList(_ work: inout [EncodeItem], _ terms: NestedArray<Term<DeBruijn>>) {
     work.append(.bit(false))
     for term in terms.reversed() {
         work.append(.term(term))
@@ -124,6 +124,8 @@ private func constantTypeTags(for constant: UPLCConstant) -> [UInt8] {
     case .bls12_381G1Element: return [9]
     case .bls12_381G2Element: return [10]
     case .bls12_381MlResult:  return [11]
+    case .array(let t, _):    return [7, 12] + typeTags(t)
+    case .value:              return [13]
     }
 }
 
@@ -140,6 +142,8 @@ private func typeTags(_ t: UPLCType) -> [UInt8] {
     case .bls12_381G1Element:  return [9]
     case .bls12_381G2Element:  return [10]
     case .bls12_381MlResult:   return [11]
+    case .array(let inner):    return [7, 12] + typeTags(inner)
+    case .value:               return [13]
     }
 }
 
@@ -162,18 +166,19 @@ private func encodeConstantValue(_ w: inout BitWriter, _ constant: UPLCConstant)
             try encodeConstantValue(&w, item)
         }
         w.writeBit(false)
+    case .array(let type, let items):
+        try encodeConstantValue(&w, .list(type, items))
+    case .value(let value):
+        try encodeConstantValue(&w, value.list)
     case .pair(_, _, let a, let b):
         try encodeConstantValue(&w, a)
         try encodeConstantValue(&w, b)
     case .data(let pd):
         let cborBytes = try pd.toCBORData()
         writeByteString(&w, Array(cborBytes))
-    case .bls12_381G1Element(let bytes):
-        w.writeBytes(Array(bytes))
-    case .bls12_381G2Element(let bytes):
-        w.writeBytes(Array(bytes))
-    case .bls12_381MlResult(let bytes):
-        w.writeBytes(Array(bytes))
+    case .bls12_381G1Element, .bls12_381G2Element, .bls12_381MlResult:
+        // Plutus defines no encoding for these, so nothing could read one back.
+        throw FlatDecodingError.unsupportedConstant(PrettyPrinter().printConstant(constant))
     }
 }
 
@@ -204,15 +209,19 @@ private func writeBigInt(_ w: inout BitWriter, _ value: BigInt) {
     } else {
         zigzag = BigUInt(value.magnitude) * 2 - 1
     }
-    var v = zigzag
-    let zero = BigUInt(0)
-    let mask = BigUInt(0x7F)
-    repeat {
-        let chunk = v & mask
-        v >>= 7
-        w.writeBit(v != zero)
-        w.writeBits(UInt64(chunk), count: 7)
-    } while v != zero
+    // Straight from the words: shifting the whole number for each group would
+    // take time in proportion to the square of its length.
+    let words = zigzag.words
+    let groups = max(1, (zigzag.bitWidth + 6) / 7)
+    for group in 0..<groups {
+        let (word, shift) = (group * 7).quotientAndRemainder(dividingBy: UInt.bitWidth)
+        var bits = word < words.count ? words[word] >> UInt(shift) : 0
+        if shift > UInt.bitWidth - 7, word + 1 < words.count {
+            bits |= words[word + 1] << UInt(UInt.bitWidth - shift)
+        }
+        w.writeBit(group < groups - 1)
+        w.writeBits(UInt64(bits & 0x7F), count: 7)
+    }
 }
 
 /// Write a byte string: length-prefixed in 8-byte groups.

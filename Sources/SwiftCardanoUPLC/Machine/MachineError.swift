@@ -22,4 +22,16 @@ public enum MachineError: Error, Sendable, Equatable {
     case integerToByteStringTooLong
     /// Builtin received wrong number of force applications.
     case forcingNonDelay
+    /// The script succeeded, but its result written out as a term has more
+    /// than `limit` nodes. A value shares its parts and a term repeats them,
+    /// so a small script can return a value whose term would not fit in memory.
+    case resultTooLarge(limit: Int)
+    /// A Plutus V3 script finished with a value other than unit, which the
+    /// ledger counts as a failure.
+    case invalidReturnValue
+    /// An argument of the builtin is larger than the protocol version allows.
+    case argumentTooLarge(DefaultFunction)
+    /// The script uses something that its Plutus version, or the protocol
+    /// version, does not have.
+    case unavailable(String)
 }

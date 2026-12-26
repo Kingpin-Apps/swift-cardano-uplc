@@ -70,7 +70,7 @@ struct CostModelVariantTests {
     }
 
     @Test("V3 has always priced multiplyInteger by the product")
-    func v3IsAlwaysVariantC() throws {
+    func v3MultiplyInteger() throws {
         let table = try Self.table(for: .v3)
         let intercept = try #require(table["multiplyInteger-cpu-arguments-intercept"])
         let slope = try #require(table["multiplyInteger-cpu-arguments-slope"])
@@ -109,5 +109,82 @@ struct CostModelVariantTests {
                 .budget(for: .verifyEd25519Signature, arguments: arguments)
         )
         #expect(sinceChang.cpu - beforeChang.cpu == slope * (messageWords - signatureWords))
+    }
+
+    /// The budgets below follow the formulas in Plutus 1.73.0.0's
+    /// `builtinCostModel{B,C,D,E}.json`.
+    @Test("Division is priced by variants D and E from van Rossem onwards")
+    func divisionVariants() throws {
+        let numbers = [1, 3, 10].map { words in
+            (Int64(words), SwiftCardanoUPLC.Value.con(.integer(BigInt(1) << (64 * (words - 1)))))
+        }
+        let functions = [DefaultFunction.divideInteger, .modInteger, .quotientInteger, .remainderInteger]
+        for version in [PlutusVersion.v1, .v2, .v3] {
+            let table = try Self.table(for: version)
+            for protocolVersion in [9, 10, 11, 12] {
+                let model = try CostModel.fromParameters(
+                    table, version: version, protocolMajorVersion: protocolVersion)
+                let isNew = protocolVersion >= 11
+                for function in functions {
+                    func p(_ name: String) throws -> Int64 { try #require(table["\(function)-\(name)"]) }
+                    func full(_ x: Int64, _ y: Int64) throws -> Int64 {
+                        let model = "cpu-arguments-model-arguments"
+                        guard version == .v3 else {
+                            return try p("\(model)-intercept") + p("\(model)-slope") * x * y
+                        }
+                        let linear = try p("\(model)-c00") + p("\(model)-c10") * x + p("\(model)-c01") * y
+                        let square = try p("\(model)-c20") * x * x + p("\(model)-c11") * x * y + p("\(model)-c02") * y * y
+                        return try max(p("\(model)-minimum"), linear + square)
+                    }
+                    let isRounding = function == .divideInteger || function == .modInteger
+                    let isRemainder = function == .modInteger || function == .remainderInteger
+                    for (x, first) in numbers {
+                        for (y, second) in numbers {
+                            let budget = try #require(model.budget(for: function, arguments: [first, second]))
+                            let cpu = x >= y ? try full(x, y)
+                                : isNew && isRounding ? try full(y, x) : try p("cpu-arguments-constant")
+                            let followsDivisor = isRemainder && (version == .v3 || isNew)
+                            let size = followsDivisor ? y : try max(p("memory-arguments-minimum"), x - y)
+                            let mem = try p("memory-arguments-intercept") + p("memory-arguments-slope") * size
+                            let label = "\(version) \(function) \(x) by \(y) at \(protocolVersion)"
+                            #expect(budget == ExBudget(cpu: cpu, mem: mem), "\(label)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test("No price but that of division changes at van Rossem", arguments: [PlutusVersion.v1, .v2, .v3])
+    func onlyDivisionChanges(version: PlutusVersion) throws {
+        let table = try Self.table(for: version)
+        let before = try CostModel.fromParameters(table, version: version, protocolMajorVersion: 10).builtinCosts
+        let since = try CostModel.fromParameters(table, version: version, protocolMajorVersion: 11).builtinCosts
+        #expect(Set(since.keys).subtracting(before.keys) == Set(ArrayAndValueTests.builtins))
+        #expect(Set(before.keys).isSubset(of: since.keys))
+        let changed = Set(before.filter { since[$0.key] != $0.value }.keys)
+        #expect(changed == (version == .v3
+            ? [.divideInteger, .modInteger] : [.divideInteger, .modInteger, .remainderInteger]))
+    }
+
+    @Test("Text is measured by its bytes from van Rossem onwards", arguments: [PlutusVersion.v1, .v2, .v3])
+    func textMeasure(version: PlutusVersion) throws {
+        let table = try Self.table(for: version)
+        // Characters, and bytes over four, rounded down.
+        for (text, characters, words) in [("", 0, 0), ("abc", 3, 0), ("abcdefghi", 9, 2), ("ééé", 3, 1), ("🎉🎉", 2, 2)] as [(String, Int64, Int64)] {
+            let value = SwiftCardanoUPLC.Value.con(.string(text))
+            for (protocolVersion, size) in [(10, characters), (11, words), (12, words)] {
+                let model = try CostModel.fromParameters(
+                    table, version: version, protocolMajorVersion: protocolVersion)
+                for function in [DefaultFunction.appendString, .equalsString, .encodeUtf8] {
+                    let costing = try #require(model.builtinCosts[function])
+                    let count = function == .encodeUtf8 ? 1 : 2
+                    let budget = model.budget(for: function, arguments: Array(repeating: value, count: count))
+                    #expect(
+                        budget == costing.budget(sizes: Array(repeating: size, count: count)),
+                        "\(function) of \(text) at \(protocolVersion)")
+                }
+            }
+        }
     }
 }

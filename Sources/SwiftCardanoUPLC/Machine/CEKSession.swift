@@ -41,6 +41,8 @@ public struct CEKSession: Sendable {
     private var machine: CEKMachine
     private var state: MachineState?
     private var failure: MachineError?
+    /// The final value as a term, once the machine has one.
+    private var result: Term<NamedDeBruijn>?
     private var finished = false
     private var reportedLogs = 0
     private var checkpoints: [Checkpoint] = []
@@ -51,6 +53,7 @@ public struct CEKSession: Sendable {
         let machine: CEKMachine
         let state: MachineState?
         let failure: MachineError?
+        let result: Term<NamedDeBruijn>?
         let finished: Bool
         let reportedLogs: Int
     }
@@ -79,7 +82,9 @@ public struct CEKSession: Sendable {
         switch state {
         case .compute(_, let env, let term)?: return .computing(term, env)
         case .returning(_, let value)?: return .returning(value)
-        case .done(let term)?: return .finished(term)
+        case .done?:
+            guard let result else { return .failed(.typeError("The session has no result.")) }
+            return .finished(result)
         case nil: return .failed(.typeError("The session has no state."))
         }
     }
@@ -105,9 +110,9 @@ public struct CEKSession: Sendable {
 
     /// `value` as a term, with the variables it closes over filled in: how a
     /// debugger shows a closure or a delayed term. `nil` if it does not read
-    /// back (an open variable).
+    /// back (an open variable), or if the term would be too large to show.
     public func term(of value: Value) -> Term<NamedDeBruijn>? {
-        try? machine.dischargeTo(value)
+        try? machine.discharge(value)
     }
 
     // MARK: - Stepping
@@ -121,11 +126,13 @@ public struct CEKSession: Sendable {
             case .compute(let ctx, let env, let term):
                 state = try machine.computeStep(ctx, env, term)
             case .returning(let ctx, let value):
-                state = try machine.returnStep(ctx, value)
-            case .done(let term):
+                let next = try machine.returnStep(ctx, value)
+                if case .done(let value) = next { result = try machine.discharge(value) }
+                state = next
+            case .done:
                 try machine.spendUnbudgetedSteps()
                 finished = true
-                events.append(.finished(term))
+                if let result { events.append(.finished(result)) }
             }
             if let (function, cost) = machine.lastBuiltin {
                 machine.lastBuiltin = nil
@@ -230,7 +237,7 @@ public struct CEKSession: Sendable {
     }
 
     private mutating func checkpoint() {
-        checkpoints.append(Checkpoint(stepIndex: stepIndex, machine: machine, state: state, failure: failure, finished: finished, reportedLogs: reportedLogs))
+        checkpoints.append(Checkpoint(stepIndex: stepIndex, machine: machine, state: state, failure: failure, result: result, finished: finished, reportedLogs: reportedLogs))
     }
 
     private mutating func restore(_ checkpoint: Checkpoint) {
@@ -238,6 +245,7 @@ public struct CEKSession: Sendable {
         machine = checkpoint.machine
         state = checkpoint.state
         failure = checkpoint.failure
+        result = checkpoint.result
         finished = checkpoint.finished
         reportedLogs = checkpoint.reportedLogs
         lastEvents = []
@@ -251,7 +259,7 @@ extension Context {
         case .frameAwaitArg(_, let outer), .frameAwaitFunTerm(_, _, let outer), .frameAwaitFunValue(_, let outer),
             .frameForce(let outer), .frameConstr(_, _, _, _, let outer), .frameCases(_, _, let outer),
             .frameCaseApplyFields(_, let outer):
-            return outer
+            return outer.value
         case .noFrame:
             return nil
         }

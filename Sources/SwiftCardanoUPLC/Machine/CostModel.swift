@@ -21,8 +21,8 @@ public struct ExBudget: Sendable, Equatable {
     /// Deduct `cpu` and `mem` from this budget.
     /// Throws `MachineError.outOfExBudget` if either goes negative.
     public mutating func spend(cpu: Int64, mem: Int64) throws {
-        self.cpu -= cpu
-        self.mem -= mem
+        self.cpu = self.cpu -| cpu
+        self.mem = self.mem -| mem
         if self.cpu < 0 || self.mem < 0 {
             throw MachineError.outOfExBudget(self)
         }
@@ -73,14 +73,55 @@ public struct CostModel: Sendable {
     /// passed.
     public let isApproximate: Bool
 
+    /// The Plutus version whose scripts this prices, or `nil` when it was not
+    /// given. `consByteString` treats a number that is not a byte differently
+    /// from one version to another, so it also decides how scripts run; without
+    /// it they run by the rules of Plutus V3.
+    public private(set) var version: PlutusVersion?
+
+    /// The protocol version whose rules builtins follow, or `nil` when it was
+    /// not given. From version 11 the ledger limits how large their arguments
+    /// may be, and text is measured by its bytes; without a version there is no
+    /// limit and text is measured by its characters.
+    public private(set) var protocolMajorVersion: Int?
+
+    /// Whether `constr` and `case` have a price. They came with Plutus Core
+    /// 1.1.0, and a chain whose parameters do not price them for a Plutus
+    /// version does not let its scripts use them either.
+    let pricesConstructors: Bool
+
     public init(
         machineStepCosts: MachineStepCosts,
         builtinCosts: [DefaultFunction: BuiltinCostingFunction],
-        isApproximate: Bool = false
+        isApproximate: Bool = false,
+        version: PlutusVersion? = nil,
+        protocolMajorVersion: Int? = nil
+    ) {
+        self.init(
+            machineStepCosts: machineStepCosts, builtinCosts: builtinCosts,
+            isApproximate: isApproximate, version: version,
+            protocolMajorVersion: protocolMajorVersion, pricesConstructors: true)
+    }
+
+    private init(
+        machineStepCosts: MachineStepCosts,
+        builtinCosts: [DefaultFunction: BuiltinCostingFunction],
+        isApproximate: Bool, version: PlutusVersion?, protocolMajorVersion: Int?, pricesConstructors: Bool
     ) {
         self.machineStepCosts = machineStepCosts
         self.builtinCosts = builtinCosts
         self.isApproximate = isApproximate
+        self.version = version
+        self.protocolMajorVersion = protocolMajorVersion
+        self.pricesConstructors = pricesConstructors
+    }
+
+    /// The same prices, for scripts of `version` under a protocol version.
+    func running(_ version: PlutusVersion, protocolMajorVersion: Int) -> CostModel {
+        var model = self
+        model.version = version
+        model.protocolMajorVersion = protocolMajorVersion
+        return model
     }
 
     /// The budget a builtin consumes for the given arguments, or `nil` when
@@ -91,8 +132,20 @@ public struct CostModel: Sendable {
     /// legitimately call it. Costing it at zero would let such a script run
     /// for free, so callers must treat `nil` as an error.
     public func budget(for function: DefaultFunction, arguments: [Value]) -> ExBudget? {
+        budget(for: function, arguments: arguments, remaining: .unlimited)
+    }
+
+    /// The same, for a run with `remaining` budget left. Measuring stops once
+    /// the cost is known to be more than that: the budget returned is then too
+    /// high to pay, but may be lower than the full cost.
+    func budget(
+        for function: DefaultFunction, arguments: [Value], remaining: ExBudget
+    ) -> ExBudget? {
         guard let costing = builtinCosts[function] else { return nil }
-        return costing.budget(sizes: ExMemory.sizes(for: function, arguments: arguments))
+        return costing.budget(sizes: ExMemory.sizes(
+            for: function, arguments: arguments, costing: costing, remaining: remaining,
+            protocolMajorVersion: protocolMajorVersion
+        ))
     }
 
     /// A placeholder model, for evaluating a script when no protocol
@@ -161,7 +214,8 @@ public struct CostModel: Sendable {
     /// This is the form the Plutus cost-model data files use; protocol
     /// parameters are the same values positionally.
     /// - Parameter protocolMajorVersion: decides which builtin semantics variant
-    ///   prices the language — see ``builtinCosts(version:protocolMajorVersion:_:)``.
+    ///   prices the language — see ``builtinCosts(version:protocolMajorVersion:_:)``
+    ///   — and how large the arguments of builtins may be.
     ///   Defaults to Chang, the first version Conway transactions are validated
     ///   under.
     public static func fromParameters(
@@ -179,6 +233,14 @@ public struct CostModel: Sendable {
             return value
         }
 
+        // A V1 or V2 model from before protocol version 11 has no prices for
+        // these, so the terms are unavailable rather than free.
+        let constructorPrices = [
+            "cekConstrCost-exBudgetCPU", "cekConstrCost-exBudgetMemory",
+            "cekCaseCost-exBudgetCPU", "cekCaseCost-exBudgetMemory",
+        ]
+        let pricesConstructors = version == .v3 || constructorPrices.allSatisfy { table[$0] != nil }
+
         let stepCosts = MachineStepCosts(
             startup:  ExBudget(cpu: lookup("cekStartupCost-exBudgetCPU"),
                                mem: lookup("cekStartupCost-exBudgetMemory")),
@@ -194,14 +256,11 @@ public struct CostModel: Sendable {
                                mem: lookup("cekForceCost-exBudgetMemory")),
             apply:    ExBudget(cpu: lookup("cekApplyCost-exBudgetCPU"),
                                mem: lookup("cekApplyCost-exBudgetMemory")),
-            // Constr and case arrived with Plutus Core 1.1.0, so a PlutusV1 or
-            // V2 cost model does not price them. Those languages cannot
-            // contain the terms either, so the cost is never charged.
-            constr:   version == .v3
+            constr:   pricesConstructors
                 ? ExBudget(cpu: lookup("cekConstrCost-exBudgetCPU"),
                            mem: lookup("cekConstrCost-exBudgetMemory"))
                 : ExBudget(cpu: 0, mem: 0),
-            kase:     version == .v3
+            kase:     pricesConstructors
                 ? ExBudget(cpu: lookup("cekCaseCost-exBudgetCPU"),
                            mem: lookup("cekCaseCost-exBudgetMemory"))
                 : ExBudget(cpu: 0, mem: 0),
@@ -234,7 +293,9 @@ public struct CostModel: Sendable {
         }
 
         return CostModel(
-            machineStepCosts: stepCosts, builtinCosts: builtinCosts, isApproximate: false
+            machineStepCosts: stepCosts, builtinCosts: builtinCosts, isApproximate: false,
+            version: version, protocolMajorVersion: protocolMajorVersion,
+            pricesConstructors: pricesConstructors
         )
     }
 }

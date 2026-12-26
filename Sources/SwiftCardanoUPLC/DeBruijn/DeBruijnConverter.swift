@@ -99,22 +99,22 @@ private func mapTerm<A, B>(
             mapped = .var(try variable(v))
         case .delay(let body):
             frames.append(.delay)
-            current = body
+            current = body.value
             continue
         case .lambda(let param, let body):
             enterLambda(param)
             frames.append(.lambda)
-            current = body
+            current = body.value
             continue
         case .apply(let f, let arg):
-            frames.append(.applyFunction(argument: arg))
-            current = f
+            frames.append(.applyFunction(argument: arg.value))
+            current = f.value
             continue
         case .constant(let c):
             mapped = .constant(c)
         case .force(let body):
             frames.append(.force)
-            current = body
+            current = body.value
             continue
         case .error:
             mapped = .error
@@ -125,12 +125,12 @@ private func mapTerm<A, B>(
                 mapped = .constr(tag: tag, fields: [])
                 break
             }
-            frames.append(.constr(tag: tag, done: [], rest: fields.dropFirst()))
+            frames.append(.constr(tag: tag, done: [], rest: fields.array.dropFirst()))
             current = first
             continue
         case .case(let arg, let branches):
-            frames.append(.caseArgument(branches: branches))
-            current = arg
+            frames.append(.caseArgument(branches: branches.array))
+            current = arg.value
             continue
         }
 

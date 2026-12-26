@@ -47,12 +47,7 @@ public struct ScriptContextBuilder: Sendable {
         resolvedInputs: [UTxO],
         version: PlutusVersion = .v2
     ) throws -> PlutusData {
-        let txInfo = try buildTxInfo(
-            transaction: transaction, resolvedInputs: resolvedInputs, version: version,
-            slotTimeline: slotTimeline
-        )
-        let purpose = try buildSpendingPurpose(input: spentInput)
-        return buildScriptContext(txInfo: txInfo, purpose: purpose)
+        try context(transaction, resolvedInputs, .spend(spentInput), version)
     }
 
     /// Build ScriptContext for a minting script.
@@ -62,12 +57,7 @@ public struct ScriptContextBuilder: Sendable {
         policyId: Data,
         version: PlutusVersion = .v2
     ) throws -> PlutusData {
-        let txInfo = try buildTxInfo(
-            transaction: transaction, resolvedInputs: resolvedInputs, version: version,
-            slotTimeline: slotTimeline
-        )
-        let purpose = try buildMintingPurpose(policyId: policyId)
-        return buildScriptContext(txInfo: txInfo, purpose: purpose)
+        try context(transaction, resolvedInputs, .mint(policy: policyId), version)
     }
 
     /// Build ScriptContext for a reward-withdrawal script (V1/V2).
@@ -78,16 +68,9 @@ public struct ScriptContextBuilder: Sendable {
         isScript: Bool = true,
         version: PlutusVersion = .v2
     ) throws -> PlutusData {
-        let txInfo = try buildTxInfo(
-            transaction: transaction, resolvedInputs: resolvedInputs, version: version,
-            slotTimeline: slotTimeline
-        )
-        let credential = try credentialData(hash: stakeCredentialHash, isScript: isScript)
-        // Rewarding wraps the credential in StakingHash.
-        let purpose = PlutusData.constructor(Constr(tag: 2, fields: [
-            .constructor(Constr(tag: 0, fields: [credential]))
-        ]))
-        return buildScriptContext(txInfo: txInfo, purpose: purpose)
+        try context(
+            transaction, resolvedInputs,
+            .reward(credential: stakeCredentialHash, isScript: isScript), version)
     }
 
     /// Build ScriptContext for a certificate script (V1/V2).
@@ -104,12 +87,53 @@ public struct ScriptContextBuilder: Sendable {
                 + "\(certificates.count) certificate(s)."
             )
         }
-        let txInfo = try buildTxInfo(
-            transaction: transaction, resolvedInputs: resolvedInputs, version: version,
-            slotTimeline: slotTimeline
-        )
-        let purpose = constr(3, [try certificateDataV1V2(certificates[certificateIndex])])
-        return buildScriptContext(txInfo: txInfo, purpose: purpose)
+        return try context(
+            transaction, resolvedInputs,
+            .certify(certificateIndex, certificates[certificateIndex]), version)
+    }
+
+    /// Builds the context of one script on its own.
+    private func context(
+        _ transaction: Transaction, _ resolvedInputs: [UTxO], _ purpose: ScriptPurpose,
+        _ version: PlutusVersion, redeemer: PlutusData? = nil, datum: PlutusData? = nil
+    ) throws -> PlutusData {
+        guard version != .v3 || redeemer != nil else {
+            throw ScriptContextError.unsupportedVersion(
+                "A PlutusV3 script context holds the redeemer: use the methods for V3.")
+        }
+        let index = TransactionIndex(transaction: transaction, resolvedInputs: resolvedInputs)
+        return try context(
+            info: transactionInfo(index, version: version), purpose: purpose, version: version,
+            redeemer: redeemer ?? .array([]), datum: datum)
+    }
+
+    /// The script context for `purpose` around `info`, the transaction info for
+    /// the same Plutus version. Only V3 has the redeemer and datum in it.
+    func context(
+        info: PlutusData, purpose: ScriptPurpose, version: PlutusVersion,
+        redeemer: PlutusData, datum: PlutusData?
+    ) throws -> PlutusData {
+        guard version == .v3 else {
+            return constr(0, [info, try purposeDataV1V2(purpose)])
+        }
+        let scriptInfo: PlutusData
+        if case .spend(let input) = purpose {
+            scriptInfo = constr(1, [try outputReferenceV3(input), maybeData(datum)])
+        } else {
+            scriptInfo = try purposeDataV3(purpose, protocolMajorVersion: protocolMajorVersion)
+        }
+        return constr(0, [info, redeemer, scriptInfo])
+    }
+
+    /// The `TxInfo` that every script of `version` in the transaction sees.
+    func transactionInfo(_ index: TransactionIndex, version: PlutusVersion) throws -> PlutusData {
+        switch version {
+        case .v1, .v2:
+            return try buildTxInfo(index, version: version, slotTimeline: slotTimeline)
+        case .v3:
+            return try buildTxInfoV3(
+                index, protocolMajorVersion: protocolMajorVersion, slotTimeline: slotTimeline)
+        }
     }
 
     // MARK: - PlutusV3
@@ -126,17 +150,8 @@ public struct ScriptContextBuilder: Sendable {
         redeemer: PlutusData,
         datum: PlutusData?
     ) throws -> PlutusData {
-        let txInfo = try buildTxInfoV3(
-            transaction: transaction,
-            resolvedInputs: resolvedInputs,
-            protocolMajorVersion: protocolMajorVersion,
-            slotTimeline: slotTimeline
-        )
-        let scriptInfo = PlutusData.constructor(Constr(tag: 1, fields: [
-            try outputReferenceV3(spentInput),
-            maybeData(datum),
-        ]))
-        return .constructor(Constr(tag: 0, fields: [txInfo, redeemer, scriptInfo]))
+        try context(
+            transaction, resolvedInputs, .spend(spentInput), .v3, redeemer: redeemer, datum: datum)
     }
 
     /// Build the PlutusV3 `ScriptContext` for a reward-withdrawal script.
@@ -150,16 +165,9 @@ public struct ScriptContextBuilder: Sendable {
         isScript: Bool = true,
         redeemer: PlutusData
     ) throws -> PlutusData {
-        let txInfo = try buildTxInfoV3(
-            transaction: transaction,
-            resolvedInputs: resolvedInputs,
-            protocolMajorVersion: protocolMajorVersion,
-            slotTimeline: slotTimeline
-        )
-        let scriptInfo = PlutusData.constructor(Constr(tag: 2, fields: [
-            try credentialData(hash: stakeCredentialHash, isScript: isScript)
-        ]))
-        return .constructor(Constr(tag: 0, fields: [txInfo, redeemer, scriptInfo]))
+        try context(
+            transaction, resolvedInputs,
+            .reward(credential: stakeCredentialHash, isScript: isScript), .v3, redeemer: redeemer)
     }
 
     /// Build the PlutusV3 `ScriptContext` for a certificate script.
@@ -181,20 +189,9 @@ public struct ScriptContextBuilder: Sendable {
                 + "\(certificates.count) certificate(s)."
             )
         }
-        let txInfo = try buildTxInfoV3(
-            transaction: transaction,
-            resolvedInputs: resolvedInputs,
-            protocolMajorVersion: protocolMajorVersion,
-            slotTimeline: slotTimeline
-        )
-        let scriptInfo = constr(3, [
-            integerData(certificateIndex),
-            try certificateDataV3(
-                certificates[certificateIndex],
-                protocolMajorVersion: protocolMajorVersion
-            ),
-        ])
-        return constr(0, [txInfo, redeemer, scriptInfo])
+        return try context(
+            transaction, resolvedInputs,
+            .certify(certificateIndex, certificates[certificateIndex]), .v3, redeemer: redeemer)
     }
 
     /// Build the PlutusV3 `ScriptContext` for a voting script.
@@ -211,14 +208,8 @@ public struct ScriptContextBuilder: Sendable {
                 + "\(voters.count) voter(s)."
             )
         }
-        let txInfo = try buildTxInfoV3(
-            transaction: transaction,
-            resolvedInputs: resolvedInputs,
-            protocolMajorVersion: protocolMajorVersion,
-            slotTimeline: slotTimeline
-        )
-        let scriptInfo = constr(4, [try voterData(voters[voterIndex])])
-        return constr(0, [txInfo, redeemer, scriptInfo])
+        return try context(
+            transaction, resolvedInputs, .vote(voters[voterIndex]), .v3, redeemer: redeemer)
     }
 
     /// Build the PlutusV3 `ScriptContext` for a proposing script — the
@@ -236,20 +227,9 @@ public struct ScriptContextBuilder: Sendable {
                 + "\(proposals.count) proposal(s)."
             )
         }
-        let txInfo = try buildTxInfoV3(
-            transaction: transaction,
-            resolvedInputs: resolvedInputs,
-            protocolMajorVersion: protocolMajorVersion,
-            slotTimeline: slotTimeline
-        )
-        let scriptInfo = constr(5, [
-            integerData(proposalIndex),
-            try proposalProcedureData(
-                proposals[proposalIndex],
-                protocolMajorVersion: protocolMajorVersion
-            ),
-        ])
-        return constr(0, [txInfo, redeemer, scriptInfo])
+        return try context(
+            transaction, resolvedInputs,
+            .propose(proposalIndex, proposals[proposalIndex]), .v3, redeemer: redeemer)
     }
 
     /// Build the PlutusV3 `ScriptContext` for a minting script.
@@ -259,66 +239,88 @@ public struct ScriptContextBuilder: Sendable {
         policyId: Data,
         redeemer: PlutusData
     ) throws -> PlutusData {
-        let txInfo = try buildTxInfoV3(
-            transaction: transaction,
-            resolvedInputs: resolvedInputs,
-            protocolMajorVersion: protocolMajorVersion,
-            slotTimeline: slotTimeline
-        )
-        let scriptInfo = PlutusData.constructor(Constr(tag: 0, fields: [
-            .bytes(try Bytes(from: policyId))
-        ]))
-        return .constructor(Constr(tag: 0, fields: [txInfo, redeemer, scriptInfo]))
+        try context(
+            transaction, resolvedInputs, .mint(policy: policyId), .v3, redeemer: redeemer)
     }
 }
 
-// MARK: — ScriptContext construction
+// MARK: — Script purposes
 
-private func buildScriptContext(txInfo: PlutusData, purpose: PlutusData) -> PlutusData {
-    .constructor(Constr(tag: 0, fields: [txInfo, purpose]))
+/// `ScriptPurpose` for V1 and V2: Minting, Spending, Rewarding, Certifying.
+///
+/// `Spending` wraps a `TxOutRef` whose transaction id is itself wrapped in
+/// `Constr 0`, `Rewarding` a credential in `StakingHash`. `Certifying` carries
+/// no index, because none of the certificates these versions can describe has
+/// an anchor that would make two of them look alike.
+private func purposeDataV1V2(_ purpose: ScriptPurpose) throws -> PlutusData {
+    switch purpose {
+    case .mint(let policy):
+        return constr(0, [.bytes(try Bytes(from: policy))])
+    case .spend(let input):
+        return constr(1, [try outputReferenceV1V2(input)])
+    case .reward(let credential, let isScript):
+        return constr(2, [constr(0, [try credentialData(hash: credential, isScript: isScript)])])
+    case .certify(_, let certificate):
+        return constr(3, [try certificateDataV1V2(certificate)])
+    case .vote, .propose:
+        throw ScriptContextError.unsupportedFeature(
+            "Voting and proposing are Conway purposes with no PlutusV1 or V2 representation; the "
+            + "ledger rejects a transaction that uses one alongside a V1 or V2 script.")
+    }
 }
 
-private func buildSpendingPurpose(input: TransactionInput) throws -> PlutusData {
-    let txId = PlutusData.constructor(Constr(tag: 0, fields: [
-        .bytes(try Bytes(from: input.transactionId.payload))
-    ]))
-    let idx = integerData(input.index)
-    let txInInfo = PlutusData.constructor(Constr(tag: 0, fields: [txId, idx]))
-    return .constructor(Constr(tag: 1, fields: [txInInfo]))  // Spending
-}
-
-private func buildMintingPurpose(policyId: Data) throws -> PlutusData {
-    let cs = PlutusData.bytes(try Bytes(from: policyId))
-    return .constructor(Constr(tag: 0, fields: [cs]))  // Minting
+/// `ScriptPurpose` for V3.
+///
+/// It names withdrawals by the bare `Credential`. Certificates and proposals
+/// carry their index: two certificates in one transaction can be identical once
+/// the ledger has dropped their anchors, so the index tells them apart.
+private func purposeDataV3(
+    _ purpose: ScriptPurpose, protocolMajorVersion: Int
+) throws -> PlutusData {
+    switch purpose {
+    case .mint(let policy):
+        return constr(0, [.bytes(try Bytes(from: policy))])
+    case .spend(let input):
+        return constr(1, [try outputReferenceV3(input)])
+    case .reward(let credential, let isScript):
+        return constr(2, [try credentialData(hash: credential, isScript: isScript)])
+    case .certify(let index, let certificate):
+        return constr(3, [
+            integerData(index),
+            try certificateDataV3(certificate, protocolMajorVersion: protocolMajorVersion),
+        ])
+    case .vote(let voter):
+        return constr(4, [try voterData(voter)])
+    case .propose(let index, let proposal):
+        return constr(5, [
+            integerData(index),
+            try proposalProcedureData(proposal, protocolMajorVersion: protocolMajorVersion),
+        ])
+    }
 }
 
 // MARK: — TxInfo construction
 
 private func buildTxInfo(
-    transaction: Transaction,
-    resolvedInputs: [UTxO],
+    _ index: TransactionIndex,
     version: PlutusVersion,
     slotTimeline: SlotTimeline?
 ) throws -> PlutusData {
-    let body = transaction.transactionBody
+    let body = index.transaction.transactionBody
+    try checkConwayFieldsUnused(body)
 
     // Inputs — resolved UTxOs in Plutus canonical order (sorted by txId bytes then index).
     // An input that cannot be resolved is an error: dropping it hands the
     // script a transaction that spends less than it really does.
     let inputs = dataList(
-        try resolvedInputsData(for: body.inputs.asArray, resolvedInputs: resolvedInputs, version: version)
+        try resolvedInputsData(index.inputs, in: index, version: version)
     )
 
-    // Reference inputs (V2+).
-    let refInputs = dataList(
-        version == .v1
-            ? []
-            : try resolvedInputsData(
-                for: body.referenceInputs?.asList ?? [],
-                resolvedInputs: resolvedInputs,
-                version: version
-            )
-    )
+    // Reference inputs. V1 has no field for them, but the ledger still refuses
+    // the ones that V1 could not describe.
+    let referenceInputs = try resolvedInputsData(
+        TransactionIndex.sorted(body.referenceInputs?.asList ?? []), in: index, version: version)
+    let refInputs = dataList(version == .v1 ? [] : referenceInputs)
 
     // Outputs — in declaration order
     let outputs = dataList(try body.outputs.map { try txOutData($0, version: version) })
@@ -334,26 +336,21 @@ private func buildTxInfo(
 
     // Withdrawals, keyed by `StakingCredential` — a list of pairs in V1 and a map
     // in V2, in Plutus's credential order rather than the ledger's.
-    let wdrl = try withdrawalsDataV1V2(body.withdrawals, version: version)
+    let wdrl = try withdrawalsDataV1V2(index.withdrawals, version: version)
 
     let validRange = try validityRangeData(
         validityStart: body.validityStart, ttl: body.ttl, slotTimeline: slotTimeline
     )
 
-    // Signatories
-    let signatories = dataList(try (body.requiredSigners?.asList ?? []).map {
-        PlutusData.bytes(try Bytes(from: $0.payload))
-    })
+    let signatories = try signatoriesData(body)
 
     // Datums from the witness set, ordered by hash — a list of pairs in V1.
-    let datums = try buildDatumsMap(
-        witnesses: transaction.transactionWitnessSet, version: version
-    )
+    let datums = try buildDatumsMap(index, version: version)
 
     // Redeemers: `Map ScriptPurpose Redeemer`. V1 has no such field.
     let redeemers: PlutusData = version == .v1
         ? .map([:])
-        : try redeemersMapV1V2(transaction: transaction)
+        : try redeemersMap(index) { try purposeDataV1V2($0) }
 
     // TxId
     let txId = PlutusData.constructor(Constr(tag: 0, fields: [
@@ -394,18 +391,18 @@ private func buildTxInfo(
 ///   - an `OutputReference`'s transaction id is likewise raw bytes
 ///   - `mint` never contains a lovelace entry
 private func buildTxInfoV3(
-    transaction: Transaction,
-    resolvedInputs: [UTxO],
+    _ index: TransactionIndex,
     protocolMajorVersion: Int,
     slotTimeline: SlotTimeline?
 ) throws -> PlutusData {
-    let body = transaction.transactionBody
+    let body = index.transaction.transactionBody
 
     let inputs = dataList(
-        try resolvedInputsData(for: body.inputs.asArray, resolvedInputs: resolvedInputs)
+        try resolvedInputsData(index.inputs, in: index, version: .v3)
     )
     let referenceInputs = dataList(
-        try resolvedInputsData(for: body.referenceInputs?.asList ?? [], resolvedInputs: resolvedInputs)
+        try resolvedInputsData(
+            TransactionIndex.sorted(body.referenceInputs?.asList ?? []), in: index, version: .v3)
     )
 
     let outputs = dataList(try body.outputs.map { try txOutData($0, version: .v3) })
@@ -418,30 +415,28 @@ private func buildTxInfoV3(
     // Certificates keep the order the transaction lists them in — a
     // certificate redeemer's index counts through that same order.
     let certificates = dataList(
-        try (body.certificates?.asList ?? []).map {
+        try index.certificates.map {
             try certificateDataV3($0, protocolMajorVersion: protocolMajorVersion)
         }
     )
-    let withdrawals = try withdrawalsDataV3(body.withdrawals)
+    let withdrawals = try withdrawalsDataV3(index.withdrawals)
     let validRange = try validityRangeData(
         validityStart: body.validityStart, ttl: body.ttl, slotTimeline: slotTimeline
     )
 
-    let signatories = dataList(try (body.requiredSigners?.asList ?? []).map {
-        PlutusData.bytes(try Bytes(from: $0.payload))
-    })
+    let signatories = try signatoriesData(body)
 
-    let redeemers = try redeemersMapV3(
-        transaction: transaction, protocolMajorVersion: protocolMajorVersion
-    )
-    let datums = try buildDatumsMap(witnesses: transaction.transactionWitnessSet)
+    let redeemers = try redeemersMap(index) {
+        try purposeDataV3($0, protocolMajorVersion: protocolMajorVersion)
+    }
+    let datums = try buildDatumsMap(index, version: .v3)
 
     // Raw bytes in V3, not Constr 0 [bytes].
     let txId = PlutusData.bytes(try Bytes(from: body.id.payload))
 
     let votes = try votesData(body.votingProcedures)
     let proposals = dataList(
-        try (body.proposalProcedures?.elementsOrdered ?? []).map {
+        try index.proposals.map {
             try proposalProcedureData($0, protocolMajorVersion: protocolMajorVersion)
         }
     )
@@ -458,40 +453,47 @@ private func buildTxInfoV3(
     ]))
 }
 
-/// Resolve a list of transaction inputs to `Input` values, in the ledger's
-/// canonical order (transaction id bytes, then output index).
+/// Refuses a transaction that uses what only V3 scripts can be shown. The
+/// ledger does not run V1 or V2 scripts in one.
+private func checkConwayFieldsUnused(_ body: TransactionBody) throws {
+    let used = [
+        ("voting procedures", !(body.votingProcedures?.voters.isEmpty ?? true)),
+        ("proposal procedures", !(body.proposalProcedures?.elementsOrdered.isEmpty ?? true)),
+        ("a current treasury value", body.currentTreasuryAmount != nil),
+        ("a treasury donation", (body.treasuryDonation?.value ?? 0) != 0),
+    ].filter(\.1).map(\.0)
+    guard used.isEmpty else {
+        throw ScriptContextError.unsupportedFeature(
+            "The transaction has \(used.joined(separator: " and ")), which PlutusV1 and V2 scripts "
+            + "cannot be shown, so the ledger does not run them in it.")
+    }
+}
+
+/// The required signers, which the ledger keeps as a set ordered by hash.
+private func signatoriesData(_ body: TransactionBody) throws -> PlutusData {
+    dataList(
+        try Set((body.requiredSigners?.asList ?? []).map(\.payload))
+            .sorted { $0.lexicographicallyPrecedes($1) }
+            .map { .bytes(try Bytes(from: $0)) })
+}
+
+/// Transaction inputs as `TxInInfo` values, in the order given.
 ///
 /// An input that is not in the resolved set is an error rather than an
 /// omission: a script handed a shorter input list sees a different
 /// transaction from the one being validated.
 private func resolvedInputsData(
-    for inputs: [TransactionInput],
-    resolvedInputs: [UTxO],
-    version: PlutusVersion = .v3
+    _ inputs: [TransactionInput], in index: TransactionIndex, version: PlutusVersion
 ) throws -> [PlutusData] {
-    let sorted = inputs.sorted {
-        if $0.transactionId.payload != $1.transactionId.payload {
-            return $0.transactionId.payload.lexicographicallyPrecedes($1.transactionId.payload)
-        }
-        return $0.index < $1.index
-    }
-    return try sorted.map { input in
-        guard let utxo = resolvedInputs.first(where: {
-            $0.input.transactionId.payload == input.transactionId.payload
-                && $0.input.index == input.index
-        }) else {
+    try inputs.map { input in
+        guard let utxo = index.resolve(input) else {
             throw ScriptContextError.unsupportedFeature(
                 "Input \(input.transactionId.payload.hexString)#\(input.index) is not in the "
                 + "resolved UTxO set, so the script context would be missing it."
             )
         }
-        if version == .v3 {
-            return .constructor(Constr(tag: 0, fields: [
-                try outputReferenceV3(utxo.input),
-                try txOutData(utxo.output, version: version),
-            ]))
-        }
-        return try txInInfoData(utxo: utxo, version: version)
+        let reference = version == .v3 ? try outputReferenceV3(input) : try outputReferenceV1V2(input)
+        return constr(0, [reference, try txOutData(utxo.output, version: version)])
     }
 }
 
@@ -510,10 +512,10 @@ private func resolvedInputsData(
 /// what the redeemer pointer is resolved against — so the two orders coexist in
 /// one context.
 private func withdrawalsDataV1V2(
-    _ withdrawals: Withdrawals?,
+    _ withdrawals: [WithdrawalCredential],
     version: PlutusVersion
 ) throws -> PlutusData {
-    let entries = orderedWithdrawalCredentials(withdrawals).sorted { lhs, rhs in
+    let entries = withdrawals.sorted { lhs, rhs in
         if lhs.isScript != rhs.isScript { return !lhs.isScript }
         return lhs.hash.lexicographicallyPrecedes(rhs.hash)
     }
@@ -530,100 +532,34 @@ private func withdrawalsDataV1V2(
     return map.isEmpty ? .map([:]) : .map(MapPairs(map))
 }
 
-/// `redeemers: Map ScriptPurpose Redeemer` for V2.
+/// `redeemers: Map ScriptPurpose Redeemer`.
 ///
-/// The V1/V2 `ScriptPurpose` has four constructors — Minting, Spending,
-/// Rewarding, Certifying — and `Spending` wraps a V1/V2 `TxOutRef`, whose
-/// transaction id is itself wrapped in `Constr 0`.
-private func redeemersMapV1V2(transaction: Transaction) throws -> PlutusData {
-    let body = transaction.transactionBody
-    guard let redeemers = transaction.transactionWitnessSet.redeemers else { return .map([:]) }
+/// One pair for each redeemer, also when two purposes look the same to the
+/// script. The order is the ledger's, which keys its redeemers by *its* purpose
+/// type and not by Plutus's: spend, then mint, then certificate, then
+/// withdrawal, then vote, then proposal, and within each by index.
+private func redeemersMap(
+    _ index: TransactionIndex, purposeData: (ScriptPurpose) throws -> PlutusData
+) throws -> PlutusData {
+    guard !index.hasUntaggedRedeemer else {
+        throw ScriptContextError.unsupportedFeature(
+            "A redeemer without a purpose tag cannot be placed in the script context.")
+    }
+    var map = MapPairs<PlutusData, PlutusData>()
+    for (pointer, data) in index.redeemers {
+        let purpose = try index.purpose(
+            tag: pointer.tag, index: pointer.index, caller: "buildScriptContext")
+        map.append(key: try purposeData(purpose), value: data)
+    }
+    return .map(map)
+}
 
-    var flattened: [(tag: RedeemerTag?, index: Int, data: PlutusData)] = []
-    switch redeemers {
-    case .list(let list):
-        flattened = list.map { ($0.tag, $0.index, $0.data) }
-    case .map(let map):
-        flattened = map.pairs.map { ($0.key.tag, $0.key.index, $0.value.data) }
-    }
-
-    let sortedInputs = body.inputs.asArray.sorted {
-        if $0.transactionId.payload != $1.transactionId.payload {
-            return $0.transactionId.payload.lexicographicallyPrecedes($1.transactionId.payload)
-        }
-        return $0.index < $1.index
-    }
-    let sortedPolicies = (body.mint.map { Array($0.data.keys) } ?? []).sorted {
-        $0.payload.lexicographicallyPrecedes($1.payload)
-    }
-
-    var pairs: [(tag: Int, index: Int, key: PlutusData, value: PlutusData)] = []
-    for entry in flattened {
-        switch entry.tag {
-        case .spend:
-            guard entry.index < sortedInputs.count else {
-                throw ScriptContextError.unsupportedFeature(
-                    "Spend redeemer index \(entry.index) is out of range for the transaction's inputs."
-                )
-            }
-            let input = sortedInputs[entry.index]
-            let txId = PlutusData.constructor(Constr(tag: 0, fields: [
-                .bytes(try Bytes(from: input.transactionId.payload))
-            ]))
-            let outRef = PlutusData.constructor(Constr(tag: 0, fields: [
-                txId, integerData(input.index)
-            ]))
-            pairs.append((0, entry.index, constr(1, [outRef]), entry.data))
-        case .mint:
-            guard entry.index < sortedPolicies.count else {
-                throw ScriptContextError.unsupportedFeature(
-                    "Mint redeemer index \(entry.index) is out of range for the transaction's mint field."
-                )
-            }
-            let purpose = PlutusData.constructor(Constr(tag: 0, fields: [
-                .bytes(try Bytes(from: sortedPolicies[entry.index].payload))
-            ]))
-            pairs.append((1, entry.index, purpose, entry.data))
-        case .cert:
-            let certificates = body.certificates?.asList ?? []
-            guard entry.index < certificates.count else {
-                throw ScriptContextError.unsupportedFeature(
-                    "Certificate redeemer index \(entry.index) is out of range for the "
-                    + "transaction's certificates."
-                )
-            }
-            // V1 and V2 name this purpose `Certifying`, and it carries only the
-            // certificate — no index, because none of the certificates they can
-            // describe has an anchor that would make two of them look alike.
-            let purpose = constr(3, [try certificateDataV1V2(certificates[entry.index])])
-            pairs.append((2, entry.index, purpose, entry.data))
-        case .reward:
-            let entries = orderedWithdrawalCredentials(body.withdrawals)
-            guard entry.index < entries.count else {
-                throw ScriptContextError.unsupportedFeature(
-                    "Reward redeemer index \(entry.index) is out of range for the transaction's withdrawals."
-                )
-            }
-            let credential = entries[entry.index]
-            let inner = try credentialData(hash: credential.hash, isScript: credential.isScript)
-            let purpose = constr(2, [constr(0, [inner])])
-            pairs.append((3, entry.index, purpose, entry.data))
-        default:
-            throw ScriptContextError.unsupportedFeature(
-                "Redeemer purpose \(String(describing: entry.tag)) has no PlutusV1 or V2 "
-                + "representation; the ledger rejects a transaction that uses one alongside a "
-                + "V1 or V2 script."
-            )
-        }
-    }
-
-    var map = OrderedDictionary<PlutusData, PlutusData>()
-    for pair in pairs.sorted(by: {
-        $0.tag != $1.tag ? $0.tag < $1.tag : $0.index < $1.index
-    }) {
-        map[pair.key] = pair.value
-    }
-    return map.isEmpty ? .map([:]) : .map(MapPairs(map))
+/// `TxOutRef` for V1 and V2, whose transaction id is wrapped in `Constr 0`.
+private func outputReferenceV1V2(_ input: TransactionInput) throws -> PlutusData {
+    constr(0, [
+        constr(0, [.bytes(try Bytes(from: input.transactionId.payload))]),
+        integerData(input.index),
+    ])
 }
 
 /// `OutputReference { transaction_id: ByteString, output_index: Int }`.
@@ -705,8 +641,7 @@ func credentialData(_ credential: some SwiftCardanoCore.Credential) throws -> Pl
 }
 
 /// `withdrawals: Pairs<Credential, Lovelace>` for V3.
-private func withdrawalsDataV3(_ withdrawals: Withdrawals?) throws -> PlutusData {
-    let entries = orderedWithdrawalCredentials(withdrawals)
+private func withdrawalsDataV3(_ entries: [WithdrawalCredential]) throws -> PlutusData {
     guard !entries.isEmpty else { return .map([:]) }
     var map = OrderedDictionary<PlutusData, PlutusData>()
     for entry in entries {
@@ -714,135 +649,6 @@ private func withdrawalsDataV3(_ withdrawals: Withdrawals?) throws -> PlutusData
             integerData(entry.amount)
     }
     return .map(MapPairs(map))
-}
-
-/// `redeemers: Pairs<ScriptPurpose, Redeemer>`.
-///
-/// The order is the ledger's, which keys its redeemers by *its* purpose type
-/// and not by Plutus's: spend, then mint, then certificate, then withdrawal,
-/// then vote, then proposal, and within each by index. That is exactly the
-/// order the redeemers appear in on the wire, so it comes out of a plain sort
-/// by tag and index — sorting by the Plutus constructor number instead would
-/// put minting first and hand the script a different map.
-private func redeemersMapV3(
-    transaction: Transaction,
-    protocolMajorVersion: Int
-) throws -> PlutusData {
-    let body = transaction.transactionBody
-    guard let redeemers = transaction.transactionWitnessSet.redeemers else { return .map([:]) }
-
-    var flattened: [(tag: RedeemerTag?, index: Int, data: PlutusData)] = []
-    switch redeemers {
-    case .list(let list):
-        flattened = list.map { ($0.tag, $0.index, $0.data) }
-    case .map(let map):
-        flattened = map.pairs.map { ($0.key.tag, $0.key.index, $0.value.data) }
-    }
-
-    let sortedInputs = body.inputs.asArray.sorted {
-        if $0.transactionId.payload != $1.transactionId.payload {
-            return $0.transactionId.payload.lexicographicallyPrecedes($1.transactionId.payload)
-        }
-        return $0.index < $1.index
-    }
-    let sortedPolicies = (body.mint.map { Array($0.data.keys) } ?? []).sorted {
-        $0.payload.lexicographicallyPrecedes($1.payload)
-    }
-
-    var pairs: [(tag: Int, index: Int, key: PlutusData, value: PlutusData)] = []
-    for entry in flattened {
-        let purpose: PlutusData
-        switch entry.tag {
-        case .spend:
-            guard entry.index < sortedInputs.count else {
-                throw ScriptContextError.unsupportedFeature(
-                    "Spend redeemer index \(entry.index) is out of range for the transaction's inputs."
-                )
-            }
-            purpose = constr(1, [try outputReferenceV3(sortedInputs[entry.index])])
-        case .mint:
-            guard entry.index < sortedPolicies.count else {
-                throw ScriptContextError.unsupportedFeature(
-                    "Mint redeemer index \(entry.index) is out of range for the transaction's mint field."
-                )
-            }
-            purpose = constr(0, [.bytes(try Bytes(from: sortedPolicies[entry.index].payload))])
-        case .cert:
-            let certificates = body.certificates?.asList ?? []
-            guard entry.index < certificates.count else {
-                throw ScriptContextError.unsupportedFeature(
-                    "Certificate redeemer index \(entry.index) is out of range for the "
-                    + "transaction's certificates."
-                )
-            }
-            purpose = constr(3, [
-                integerData(entry.index),
-                try certificateDataV3(
-                    certificates[entry.index], protocolMajorVersion: protocolMajorVersion
-                ),
-            ])
-        case .reward:
-            let credentials = orderedWithdrawalCredentials(body.withdrawals)
-            guard entry.index < credentials.count else {
-                throw ScriptContextError.unsupportedFeature(
-                    "Reward redeemer index \(entry.index) is out of range for the transaction's withdrawals."
-                )
-            }
-            let credential = credentials[entry.index]
-            purpose = constr(2, [
-                try credentialData(hash: credential.hash, isScript: credential.isScript)
-            ])
-        case .voting:
-            let voters = orderedVoters(body.votingProcedures)
-            guard entry.index < voters.count else {
-                throw ScriptContextError.unsupportedFeature(
-                    "Vote redeemer index \(entry.index) is out of range for the transaction's voters."
-                )
-            }
-            purpose = constr(4, [try voterData(voters[entry.index])])
-        case .proposing:
-            let proposals = body.proposalProcedures?.elementsOrdered ?? []
-            guard entry.index < proposals.count else {
-                throw ScriptContextError.unsupportedFeature(
-                    "Proposal redeemer index \(entry.index) is out of range for the "
-                    + "transaction's proposals."
-                )
-            }
-            purpose = constr(5, [
-                integerData(entry.index),
-                try proposalProcedureData(
-                    proposals[entry.index], protocolMajorVersion: protocolMajorVersion
-                ),
-            ])
-        case .none:
-            throw ScriptContextError.unsupportedFeature(
-                "A redeemer without a purpose tag cannot be placed in the script context."
-            )
-        }
-        pairs.append((redeemerTagOrder(entry.tag), entry.index, purpose, entry.data))
-    }
-
-    var map = OrderedDictionary<PlutusData, PlutusData>()
-    for pair in pairs.sorted(by: {
-        $0.tag != $1.tag ? $0.tag < $1.tag : $0.index < $1.index
-    }) {
-        map[pair.key] = pair.value
-    }
-    return map.isEmpty ? .map([:]) : .map(MapPairs(map))
-}
-
-/// A redeemer tag's place in the ledger's ordering, which is the number it
-/// carries on the wire.
-private func redeemerTagOrder(_ tag: RedeemerTag?) -> Int {
-    switch tag {
-        case .spend: return 0
-        case .mint: return 1
-        case .cert: return 2
-        case .reward: return 3
-        case .voting: return 4
-        case .proposing: return 5
-        case .none: return 6
-    }
 }
 
 /// The transaction's voters, in the ledger's order. A vote redeemer's index
@@ -865,21 +671,21 @@ func maybeData(_ value: PlutusData?) -> PlutusData {
 
 // MARK: — TxInInfo / TxOut helpers
 
-private func txInInfoData(utxo: UTxO, version: PlutusVersion) throws -> PlutusData {
-    let txId = PlutusData.constructor(Constr(tag: 0, fields: [
-        .bytes(try Bytes(from: utxo.input.transactionId.payload))
-    ]))
-    let idx = integerData(utxo.input.index)
-    let outRef = PlutusData.constructor(Constr(tag: 0, fields: [txId, idx]))
-    let out = try txOutData(utxo.output, version: version)
-    return .constructor(Constr(tag: 0, fields: [outRef, out]))
-}
-
 /// Encode a `TransactionOutput` as TxOut PlutusData.
 ///
 /// - V1: `Constr(0, [address, value, Maybe DatumHash])`
 /// - V2/V3: `Constr(0, [address, value, OutputDatum, Maybe ScriptHash])`
 private func txOutData(_ output: TransactionOutput, version: PlutusVersion) throws -> PlutusData {
+    guard output.address.byronAddress == nil else {
+        throw ScriptContextError.unsupportedFeature(
+            "A Byron address has no Plutus representation, so the ledger runs no script in a "
+            + "transaction with an input or output at one.")
+    }
+    if version == .v1, case .data = output.datumOption?.datum {
+        throw ScriptContextError.unsupportedFeature(
+            "PlutusV1 cannot be shown an inline datum, so the ledger runs no V1 script in a "
+            + "transaction with one in its inputs or outputs.")
+    }
     let addr  = try addressData(output.address)
     let value = valueData(output.amount)
 
@@ -923,7 +729,8 @@ private func outputDatumV2(_ output: TransactionOutput) -> PlutusData {
 
 /// V2 reference-script field: `Nothing = Constr(1,[])`, `Just h = Constr(0,[h])`
 private func outputMaybeRefScript(_ output: TransactionOutput) throws -> PlutusData {
-    if let script = output.script, let sh = try? scriptHash(script: script) {
+    if let script = output.script {
+        let sh = try scriptHash(script: script)
         return .constructor(Constr(tag: 0, fields: [.bytes(.byteString(ByteString(bytes: sh.payload)))]))
     }
     return .constructor(Constr(tag: 1, fields: []))  // Nothing
@@ -1051,35 +858,19 @@ private func mintValueData(_ multiAsset: MultiAsset?, version: PlutusVersion) ->
 
 // MARK: — Datums map
 
-/// Build `txInfoData`: `Map { DatumHash => Datum }` from the transaction witness set.
 /// `datums` — the witness set's data, keyed by datum hash.
 ///
 /// The ledger keeps these in a map ordered by hash, so they reach a script in that
-/// order and not in the order the witness set happens to list them. V1 holds them
+/// order, each once, and not as the witness set happens to list them. V1 holds them
 /// as a list of pairs, as it does withdrawals; V2 and V3 hold a map.
-private func buildDatumsMap(
-    witnesses: TransactionWitnessSet,
-    version: PlutusVersion = .v3
-) throws -> PlutusData {
-    var pairs: [(hash: Data, key: PlutusData, value: PlutusData)] = []
-    for datum in witnesses.plutusData?.asList ?? [] {
-        guard let cborData = try? datum.toCBORData(),
-              let hashBytes = try? Hash().blake2b(
-                  data: cborData, digestSize: 32, encoder: RawEncoder.self
-              )
-        else { continue }
-        pairs.append((
-            hashBytes, .bytes(.byteString(ByteString(bytes: hashBytes))), datum
-        ))
-    }
-    pairs.sort { $0.hash.lexicographicallyPrecedes($1.hash) }
-
+private func buildDatumsMap(_ index: TransactionIndex, version: PlutusVersion) throws -> PlutusData {
+    let pairs = try index.datums().map { (key: PlutusData.bytes(.byteString(ByteString(bytes: $0.hash))), value: $0.datum) }
     if version == .v1 {
         return dataList(pairs.map { constr(0, [$0.key, $0.value]) })
     }
-    var map = OrderedDictionary<PlutusData, PlutusData>()
-    for pair in pairs { map[pair.key] = pair.value }
-    return map.isEmpty ? .map([:]) : .map(MapPairs(map))
+    var map = MapPairs<PlutusData, PlutusData>()
+    map.elements = pairs
+    return .map(map)
 }
 
 // MARK: — ValidRange
