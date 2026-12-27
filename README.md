@@ -232,7 +232,10 @@ resolve is in `unresolvedInputs`, as what locks it is not known.
 Each script may spend a whole transaction's budget, which is how you find out what
 to declare; `RedeemerResult.exceedsDeclaredUnits` tells you when it spent more than
 its redeemer declares. To check a finished transaction the way a node does, pass
-`enforcingDeclaredUnits: true`.
+`enforcingDeclaredUnits: true`. For a transaction from someone else use
+`evaluateWithinLimits(transaction:resolvedInputs:)`, which bounds the work of all
+its scripts together. `checkWellFormed(_:protocolMajorVersion:)` tells whether the
+ledger can read a script at all.
 
 A script fails, as on chain, when it uses a builtin, term or program version that
 its language does not have under the protocol version, when it has a free variable,

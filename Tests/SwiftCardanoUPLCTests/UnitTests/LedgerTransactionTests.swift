@@ -354,6 +354,90 @@ struct LedgerVerdictTests {
         #expect(!huge.success)
     }
 
+    /// A script that declares too little fails, and is measured all the same.
+    @Test func underDeclaredUnitsAreMeasured() async throws {
+        let phaseTwo = try PhaseTwo(protocolParameters: parameters())
+        var spending = Spending()
+        let spent = try #require(try await spending.evaluate(phaseTwo).redeemers[0].consumedBudget)
+
+        func bounded(_ mem: Int64, _ steps: Int64) async throws -> PhaseTwoResult {
+            spending.redeemers = [Redeemer(
+                tag: .spend, index: 0, data: .bigInt(.int(7)),
+                exUnits: ExecutionUnits(mem: mem, steps: steps))]
+            let (transaction, utxos, _) = try spending.make()
+            return try await phaseTwo.evaluateWithinLimits(transaction: transaction, resolvedInputs: utxos)
+        }
+        let exact = try await bounded(spent.mem, spent.cpu)
+        #expect(exact.success)
+        #expect(exact.redeemers[0].isFullyMeasured)
+
+        for (mem, steps) in [(0, 0), (spent.mem - 1, spent.cpu), (spent.mem, spent.cpu - 1)] {
+            let short = try await bounded(mem, steps)
+            #expect(!short.success && !short.exceedsTransactionLimit)
+            #expect(short.redeemers[0].isFullyMeasured)
+            #expect(short.redeemers[0].consumedBudget == spent)
+            #expect(short.redeemers[0].exceedsDeclaredUnits)
+            guard case .outOfExBudget? = short.redeemers[0].error else {
+                Issue.record("\(short)")
+                continue
+            }
+        }
+
+        let huge = try await bounded(spent.mem, 1 << 50)
+        #expect(huge.redeemers[0].passed && huge.exceedsTransactionLimit && !huge.success)
+
+        // What it fails with when it can run to its end is what is reported.
+        spending.source = "(error)"
+        #expect(try await bounded(0, 0).redeemers[0].error == .evaluationFailure)
+    }
+
+    /// Whatever the redeemers declare, their scripts share one budget.
+    @Test(arguments: [Int64(1), 14_000_000]) func loopingScriptsShareABudget(declared: Int64) async throws {
+        let parameters = try parameters()
+        let phaseTwo = try PhaseTwo(protocolParameters: parameters)
+        var spending = Spending(version: .v3)
+        spending.source = "[ (lam x [ x x ]) (lam x [ x x ]) ]"
+        let count = 12
+        spending.change = { body, hash in
+            let credential = StakeCredential(credential: .scriptHash(hash))
+            body.certificates = try .list((0..<count).map {
+                try .register(Register(stakeCredential: credential, coin: UInt64($0)))
+            })
+        }
+        spending.redeemers += (0..<count).map {
+            Redeemer(
+                tag: .cert, index: $0, data: .bigInt(.int(0)),
+                exUnits: ExecutionUnits(mem: declared, steps: 10_000_000_000))
+        }
+        let (transaction, utxos, _) = try spending.make()
+        let result = try await phaseTwo.evaluateWithinLimits(transaction: transaction, resolvedInputs: utxos)
+        #expect(result.redeemers.count == count + 1)
+        #expect(result.redeemers.allSatisfy { !$0.passed && !$0.isFullyMeasured })
+        let spent = result.redeemers.compactMap(\.consumedBudget).reduce(Int64(0)) { $0 + max(0, $1.mem) }
+        let limit = Int64(try #require(parameters.maxTxExecutionUnits).memory)
+        // One transaction's budget, and the last batch of steps of each script.
+        #expect(spent < limit + Int64(count) * 1_000_000)
+    }
+
+    @Test func wellFormedScripts() throws {
+        let good = try enveloped("(lam c (con unit ()))")
+        for version in [PlutusVersion.v1, .v2, .v3] {
+            try checkWellFormed(makeScript(good, version), protocolMajorVersion: 10)
+            #expect(throws: (any Error).self) {
+                try checkWellFormed(makeScript(Data([0x43, 1, 2, 3]), version), protocolMajorVersion: 10)
+            }
+            #expect(throws: (any Error).self) {
+                try checkWellFormed(makeScript(Data([1, 2, 3]), version), protocolMajorVersion: 10)
+            }
+        }
+        // V3 came with protocol version 9.
+        #expect(throws: MachineError.self) {
+            try checkWellFormed(makeScript(good, .v3), protocolMajorVersion: 8)
+        }
+        try checkWellFormed(
+            .nativeScript(.scriptPubkey(ScriptPubkey(keyHash: key(1)))), protocolMajorVersion: 10)
+    }
+
     /// The last of several redeemers with one pointer counts, for all of them.
     @Test func repeatedPointers() async throws {
         var spending = Spending()

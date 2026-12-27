@@ -60,6 +60,11 @@ public struct RedeemerResult: Sendable {
     /// script to spend.
     public let declaredUnits: ExecutionUnits?
 
+    /// Whether the script ran to its own end, in success or failure, so that
+    /// `consumedBudget` is all that it takes. False when it was stopped for
+    /// want of budget, or never ran.
+    public let isFullyMeasured: Bool
+
     /// Whether the script spent more than its redeemer declares, so would fail
     /// on chain. Always false when the budget was not measured.
     public var exceedsDeclaredUnits: Bool {
@@ -75,7 +80,8 @@ public struct RedeemerResult: Sendable {
         error: MachineError?,
         budgetMeasured: Bool = false,
         consumedBudget: ExBudget? = nil,
-        declaredUnits: ExecutionUnits? = nil
+        declaredUnits: ExecutionUnits? = nil,
+        isFullyMeasured: Bool? = nil
     ) {
         self.index = index
         self.passed = passed
@@ -85,6 +91,9 @@ public struct RedeemerResult: Sendable {
         self.error = error
         self.budgetMeasured = budgetMeasured
         self.declaredUnits = declaredUnits
+        let ranOut = if case .outOfExBudget = error { true } else { false }
+        self.isFullyMeasured = isFullyMeasured
+            ?? (budgetMeasured && consumedBudget != nil && !ranOut)
     }
 }
 
@@ -182,6 +191,46 @@ public struct PhaseTwo: @unchecked Sendable {
         resolvedInputs: [UTxO],
         enforcingDeclaredUnits: Bool = false
     ) async throws -> PhaseTwoResult {
+        try await evaluate(
+            transaction: transaction, resolvedInputs: resolvedInputs,
+            budgets: enforcingDeclaredUnits ? .declared : .wholeTransactionEach)
+    }
+
+    /// Evaluates all Plutus scripts in a transaction as the ledger does, each
+    /// with the units its redeemer declares, and measures what those need that
+    /// declare too little.
+    ///
+    /// All the scripts together spend at most about twice what the protocol
+    /// lets one transaction spend, whatever the transaction holds, so this is
+    /// the one to use for a transaction from someone else:
+    ///
+    /// - When the units declared add up to more than a transaction may use,
+    ///   ``PhaseTwoResult/exceedsTransactionLimit`` is true, as the ledger
+    ///   refuses the transaction before it runs anything.
+    /// - A script that runs out of the units it declares has not passed. It is
+    ///   run again to find what it needs, as long as one transaction's budget,
+    ///   shared by all such scripts, lasts. When it gets to its end,
+    ///   ``RedeemerResult/isFullyMeasured`` is true and
+    ///   ``RedeemerResult/consumedBudget`` is what to declare; when it then
+    ///   fails, ``RedeemerResult/error`` says why.
+    public func evaluateWithinLimits(
+        transaction: Transaction,
+        resolvedInputs: [UTxO]
+    ) async throws -> PhaseTwoResult {
+        try await evaluate(
+            transaction: transaction, resolvedInputs: resolvedInputs, budgets: .declaredThenShared)
+    }
+
+    /// What the scripts of a transaction get to spend.
+    private enum Budgets {
+        case wholeTransactionEach, declared, declaredThenShared
+    }
+
+    private func evaluate(
+        transaction: Transaction,
+        resolvedInputs: [UTxO],
+        budgets: Budgets
+    ) async throws -> PhaseTwoResult {
         let redeemers = Self.redeemers(of: transaction)
         let index = TransactionIndex(transaction: transaction, resolvedInputs: resolvedInputs)
         var preparation = preparation(index)
@@ -217,23 +266,51 @@ public struct PhaseTwo: @unchecked Sendable {
             }
         }
 
-        try await withThrowingTaskGroup(of: RedeemerResult.self) { group in
-            for (position, script) in prepared {
-                group.addTask {
-                    try Task.checkCancellation()
-                    return run(script, index: position, enforcingDeclaredUnits: enforcingDeclaredUnits)
+        let limit = transactionLimit.map {
+            ExBudget(cpu: Int64(clamping: $0.steps), mem: Int64(clamping: $0.memory))
+        }
+        let declared = last.values.compactMap { redeemers[$0].exUnits }
+            .reduce(ExecutionUnits(mem: 0, steps: 0), +)
+        func isOver(_ limit: ExBudget) -> Bool {
+            declared.steps > limit.cpu || declared.mem > limit.mem
+        }
+        let exceedsLimit = budgets != .wholeTransactionEach && limit.map(isOver) ?? false
+
+        // Declared units over the limit bound nothing, so then every script
+        // runs on the shared budget alone.
+        var stopped = prepared
+        if budgets != .declaredThenShared || !isOver(limit ?? .restricted) {
+            stopped = []
+            try await withThrowingTaskGroup(of: RedeemerResult.self) { group in
+                for (position, script) in prepared {
+                    group.addTask {
+                        try Task.checkCancellation()
+                        return run(
+                            script, index: position,
+                            budget: budgets == .wholeTransactionEach ? .restricted : script.declaredBudget)
+                    }
+                }
+                for try await result in group { results[result.index] = result }
+            }
+            if budgets == .declaredThenShared {
+                stopped = prepared.filter {
+                    if case .outOfExBudget? = results[$0.position]?.error { true } else { false }
                 }
             }
-            for try await result in group { results[result.index] = result }
         }
 
-        var exceedsLimit = false
-        if enforcingDeclaredUnits, let transactionLimit {
-            let declared = last.values.compactMap { redeemers[$0].exUnits }
-                .reduce(ExecutionUnits(mem: 0, steps: 0), +)
-            exceedsLimit = UInt64(clamping: declared.mem) > transactionLimit.memory
-                || UInt64(clamping: declared.steps) > transactionLimit.steps
+        // One after another, each on what the ones before it left.
+        var shared = limit ?? .restricted
+        for (position, script) in stopped {
+            try Task.checkCancellation()
+            let measured = run(script, index: position, budget: shared)
+            if let spent = measured.consumedBudget {
+                shared = ExBudget(cpu: max(0, shared.cpu -| spent.cpu), mem: max(0, shared.mem -| spent.mem))
+            }
+            results[position] = measured.judged(against: script.declaredBudget)
+            await Task.yield()
         }
+
         return PhaseTwoResult(
             redeemers: redeemers.enumerated().compactMap { current, redeemer in
                 results[position(redeemer, current)].map { $0.at(current, declaring: redeemer.exUnits) }
@@ -254,11 +331,26 @@ public struct PhaseTwo: @unchecked Sendable {
 }
 
 private extension RedeemerResult {
+    /// The result of a run on another budget, as it is for a script that may
+    /// spend `declared`: one that takes more does not pass.
+    func judged(against declared: ExBudget) -> RedeemerResult {
+        guard budgetMeasured, let consumedBudget else { return self }
+        let remaining = ExBudget(
+            cpu: declared.cpu -| consumedBudget.cpu, mem: declared.mem -| consumedBudget.mem)
+        let isOver = remaining.cpu < 0 || remaining.mem < 0
+        return RedeemerResult(
+            index: index, passed: passed && !isOver, remainingBudget: remaining, logs: logs,
+            error: error ?? (isOver ? .outOfExBudget(remaining) : nil),
+            budgetMeasured: budgetMeasured, consumedBudget: consumedBudget,
+            declaredUnits: declaredUnits, isFullyMeasured: isFullyMeasured)
+    }
+
     /// This result for the redeemer at `index`.
     func at(_ index: Int, declaring units: ExecutionUnits?) -> RedeemerResult {
         RedeemerResult(
             index: index, passed: passed, remainingBudget: remainingBudget, logs: logs, error: error,
-            budgetMeasured: budgetMeasured, consumedBudget: consumedBudget, declaredUnits: units)
+            budgetMeasured: budgetMeasured, consumedBudget: consumedBudget, declaredUnits: units,
+            isFullyMeasured: isFullyMeasured)
     }
 }
 
@@ -283,6 +375,11 @@ public struct PreparedScript: Sendable {
     /// Whether a run's budget is meaningful: false when the cost model is
     /// a placeholder, in which case the script runs unmetered.
     public var budgetMeasured: Bool { !costModel.isApproximate }
+
+    /// What its redeemer declares, which is what the ledger lets it spend.
+    var declaredBudget: ExBudget {
+        ExBudget(cpu: redeemer.exUnits?.steps ?? 0, mem: redeemer.exUnits?.mem ?? 0)
+    }
 
     /// A machine to run ``applied`` on: with the ledger's per-transaction
     /// limit when the cost model is real, unmetered when it is a placeholder.
@@ -398,18 +495,13 @@ private func preparationError(_ error: any Error) -> MachineError {
 // MARK: — Single-script evaluation
 
 private func run(
-    _ script: PreparedScript, index: Int, enforcingDeclaredUnits: Bool
+    _ script: PreparedScript, index: Int, budget: ExBudget
 ) -> RedeemerResult {
     // An approximate cost model cannot decide budget exhaustion — it
-    // reports correct scripts as out of budget. The prepared machine runs
-    // unmetered then, and `budgetMeasured` says so.
-    var machine = script.machine()
-    if enforcingDeclaredUnits, script.budgetMeasured {
-        let units = script.redeemer.exUnits
-        machine = CEKMachine(
-            budget: ExBudget(cpu: units?.steps ?? 0, mem: units?.mem ?? 0),
-            costModel: script.costModel)
-    }
+    // reports correct scripts as out of budget. The machine runs unmetered
+    // then, and `budgetMeasured` says so.
+    var machine = CEKMachine(
+        budget: script.budgetMeasured ? budget : .unlimited, costModel: script.costModel)
     let error = machine.failure(running: script.applied, requiringUnit: script.version == .v3)
     return RedeemerResult(index: index, passed: error == nil,
                           remainingBudget: machine.remainingBudget,

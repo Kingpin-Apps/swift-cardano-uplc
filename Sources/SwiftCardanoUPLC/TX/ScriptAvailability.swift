@@ -1,3 +1,4 @@
+import Foundation
 import SwiftCardanoCore
 
 // What a script may use depends on its Plutus version and on the protocol
@@ -45,6 +46,28 @@ private func introduction(of function: DefaultFunction, in version: PlutusVersio
     case (.v3, .version11): return 11
     case (.v3, _): return 9
     }
+}
+
+/// Checks that the ledger can read a Plutus script under a protocol version.
+///
+/// The ledger makes this check of every script in a transaction's witness set
+/// and outputs, whether or not the script runs, and refuses the transaction
+/// when one fails: the script has to be flat bytes in one CBOR byte string,
+/// and use only what its Plutus version has under the protocol version.
+///
+/// A native script always passes: it has no such encoding.
+/// - Throws: What is wrong with the script.
+public func checkWellFormed(_ script: ScriptType, protocolMajorVersion: Int) throws {
+    let bytes: Data
+    let version: PlutusVersion
+    switch script {
+    case .nativeScript: return
+    case .plutusV1Script(let script): (bytes, version) = (script.data, .v1)
+    case .plutusV2Script(let script): (bytes, version) = (script.data, .v2)
+    case .plutusV3Script(let script): (bytes, version) = (script.data, .v3)
+    }
+    let program = try FlatDecoder().decode(extractFlatBytes(from: bytes, version: version))
+    try checkAvailability(of: program, version: version, protocolMajorVersion: protocolMajorVersion)
 }
 
 /// Checks that the ledger lets a script of `version` be `program` under the

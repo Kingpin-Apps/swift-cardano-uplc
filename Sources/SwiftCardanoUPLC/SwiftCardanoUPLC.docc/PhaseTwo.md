@@ -48,6 +48,15 @@ A script may normally spend a whole transaction's budget, so that you can find o
 what to declare. Pass `enforcingDeclaredUnits: true` to give each script only what
 its redeemer declares, as a node does.
 
+Each script then has its own budget, so a transaction with many redeemers can take
+long to evaluate. Use ``PhaseTwo/evaluateWithinLimits(transaction:resolvedInputs:)``
+for a transaction from someone else: it gives each script what its redeemer
+declares, measures those that declare too little on one shared budget, and so does
+at most about twice the work that the protocol allows one transaction.
+
+``checkWellFormed(_:protocolMajorVersion:)`` tells whether the ledger can read a
+script, which it asks of every script in the witness set and in the outputs.
+
 A script also fails, without running, when its bytes are not one CBOR byte string,
 when it has a free variable, and when it holds a builtin, term or program version
 that its language does not have under the protocol version. A V3 script fails when
