@@ -1,3 +1,16 @@
+## 0.9.0 (2026-12-27)
+
+### BREAKING CHANGE
+
+- children of terms, contexts and values are wrapped in
+Nested and NestedArray and read through .value. List constants are a
+ConstantList, and BLS points have their own types.
+
+### Fix
+
+- show guardrails scripts every cost model of a parameter update
+- resolve the findings of the 0.8.4 security audit
+
 ## 0.8.4 (2026-11-18)
 
 ### Fix
