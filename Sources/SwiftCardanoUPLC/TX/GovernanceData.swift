@@ -302,7 +302,8 @@ func changedParametersData(_ update: ProtocolParamUpdate) throws -> PlutusData {
 }
 
 /// Cost models as a parameter update carries them: each language's numbers as a
-/// plain list, keyed by the language's own number.
+/// plain list, keyed by the language's own number. The ledger shows a script the
+/// languages it does not know as well.
 private func costModelsData(_ costModels: CostModels) throws -> PlutusData {
     var map = OrderedDictionary<PlutusData, PlutusData>()
     for (language, model) in [
@@ -312,6 +313,10 @@ private func costModelsData(_ costModels: CostModels) throws -> PlutusData {
     ] {
         guard let model else { continue }
         map[.bigInt(.int(language))] = dataList(model.values.map { .bigInt(.int($0)) })
+    }
+    // Already in the order of their numbers, all above the three known ones.
+    for (language, values) in costModels.otherLanguages {
+        map[.bigInt(.int(Int64(language)))] = dataList(values.map { .bigInt(.int($0)) })
     }
     return map.isEmpty ? .map([:]) : .map(MapPairs(map))
 }

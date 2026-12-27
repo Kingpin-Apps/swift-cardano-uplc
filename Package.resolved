@@ -1,5 +1,5 @@
 {
-  "originHash" : "a74415e95529975d53a853ffab06912cce63b409e719e7dcf24e0eb88822e362",
+  "originHash" : "004157cdc3ddba3e88accb09a21e5412b8160ec41269b3749383d43ea1a8fa84",
   "pins" : [
     {
       "identity" : "base32",
@@ -60,8 +60,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Kingpin-Apps/swift-blst.git",
       "state" : {
-        "revision" : "54b95292ed7e1bf38d7ae307f403bd3f23c1f6f7",
-        "version" : "0.1.9"
+        "revision" : "f43b47b10fa59f8430b9f426c7447809fbfea7ce",
+        "version" : "0.1.10"
       }
     },
     {
@@ -69,8 +69,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Kingpin-Apps/swift-cardano-core.git",
       "state" : {
-        "revision" : "62d8ce2f790b509c04f71cc9119703b1408bf7e1",
-        "version" : "0.11.0"
+        "revision" : "a927223608fd8aa38e7b771a1d38117ad64c7e20",
+        "version" : "0.11.3"
       }
     },
     {
