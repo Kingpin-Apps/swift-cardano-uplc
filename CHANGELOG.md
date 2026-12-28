@@ -1,3 +1,9 @@
+## 0.10.0 (2026-12-28)
+
+### Feat
+
+- bound the work of evaluating a stranger's transaction
+
 ## 0.9.0 (2026-12-27)
 
 ### BREAKING CHANGE
