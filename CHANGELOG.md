@@ -1,3 +1,11 @@
+## 0.10.1 (2027-01-01)
+
+### Fix
+
+- **deps**: require swift-cardano-core 0.13.1
+- **deps**: drop the unused swift-log dependency
+- build for Wasm again
+
 ## 0.10.0 (2026-12-28)
 
 ### Feat
