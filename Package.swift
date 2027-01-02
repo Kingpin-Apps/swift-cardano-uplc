@@ -12,7 +12,6 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/apple/swift-crypto.git", from: "4.5.0"),
-        .package(url: "https://github.com/apple/swift-log.git", from: "1.12.0"),
         // BigInt 6.x is source-compatible with 5.7.0; the major bump only raised the
         // manifest's tools version. Keep 5.x admissible for consumers still on it.
         .package(url: "https://github.com/attaswift/BigInt.git", "5.7.0"..<"7.0.0"),
@@ -33,7 +32,6 @@ let package = Package(
                 .product(name: "P256K", package: "swift-secp256k1"),
                 .product(name: "libsecp256k1", package: "swift-secp256k1"),
                 .product(name: "BigInt", package: "BigInt"),
-                .product(name: "Logging", package: "swift-log"),
                 .product(
                     name: "Crypto",
                     package: "swift-crypto",
