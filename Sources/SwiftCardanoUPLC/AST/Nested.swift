@@ -80,6 +80,10 @@ final class Teardown {
 
     // MARK: One for each thread
 
+    #if os(WASI)
+    // WebAssembly runs on a single thread, and has no thread-specific storage.
+    nonisolated(unsafe) private static let current = Teardown()
+    #else
     private static let key: pthread_key_t = {
         var key = pthread_key_t()
         #if canImport(Darwin)
@@ -100,6 +104,7 @@ final class Teardown {
         pthread_setspecific(key, Unmanaged.passRetained(new).toOpaque())
         return new
     }
+    #endif
 }
 
 /// One child of a tree node, freed in a loop however deep it nests.
